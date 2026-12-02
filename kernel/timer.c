@@ -10,14 +10,6 @@
     IN8b(0x71);                     \
 })
 
-void ListInit(struct List *list);
-void ListForeAdd(struct List *new, struct List *list);
-void ListBackAdd(struct List *list, struct List *new);
-struct List* ListNext(struct List *list);
-struct List* ListPrev(struct List *list);
-int ListIsEmpty(struct List *list);
-int ListDelete(struct List *list);
-
 Time global_time = {0};
 
 static timer_list timer_list_header;

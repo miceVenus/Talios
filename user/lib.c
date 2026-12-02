@@ -43,6 +43,11 @@ SYSFUNC_DEF(getdents)
 SYSFUNC_DEF(mmap)
 SYSFUNC_DEF(munmap)
 SYSFUNC_DEF(msync)
+#ifdef TALIOS_EXPERIMENT
+SYSFUNC_DEF(exp_memory)
+SYSFUNC_DEF(exp_sched)
+SYSFUNC_DEF(exp_tlb)
+#endif
 __SYSFUNC_DEF_(_exit, __NR_exit)
 
 

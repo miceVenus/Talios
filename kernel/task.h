@@ -6,6 +6,7 @@
 
 #include "vfs.h"
 #include "spin_lock.h"
+#include "utils/min_heap.h"
 
 #define STACK_SIZE 32768
 #define MAX_SYS_CALL 128
@@ -113,6 +114,8 @@ typedef struct TaskStruct{
     long priority;
     long vrun_time;
     long cpu_id;    /* Owner until the CPU has left this task's stack. */
+    struct MinHeapNode ready_node;
+    unsigned long ready_order;
 
     file * handle_array[MAX_HANDLE_PER_TASK];
     struct TaskStruct * parent;

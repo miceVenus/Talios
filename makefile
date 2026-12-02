@@ -4,6 +4,7 @@ LD 		:= 	ld
 OBJCOPY := 	objcopy
 AS 		:=	as
 NAS 	:= 	nasm
+HOSTCC  ?= cc
 # QEMU	:= 	qemu-system-x86_64 no more QEMU There is some bug on Int 13h
 BOCHS 	?= 	bochs
 BOCHSFILE 	:= ./bochsrc.floppy
@@ -44,7 +45,7 @@ USER_TARGET	:= 	$(BINDIR)/user.bin
 KERNELBIN	:= 	$(BINDIR)/kernel.bin
 INITBIN		:= 	$(BINDIR)/init.bin
 
-KERNEL_SRCS  	:= 	$(wildcard $(KENRELDIR)/*.c)
+KERNEL_SRCS  	:= 	$(wildcard $(KENRELDIR)/*.c $(KENRELDIR)/utils/*.c)
 USER_SRCS  		:= 	$(wildcard $(USERDIR)/*.c)
 AS_SRCS 	:=	$(wildcard $(KENRELDIR)/*.S)
 TEST_SRCS 	:=	$(wildcard $(TESTDIR)/*.c)
@@ -90,11 +91,14 @@ $(OBJDIR)/%.o: $(KENRELDIR)/%.S | $(OBJDIR)
 $(TARGET): $(OBJS) $(KENRELDIR)/kernel.lds | $(BINDIR)
 	$(LD) $(LDFLAGS) -T $(KENRELDIR)/kernel.lds -o $@ $(OBJS)
 
+# Preserve the source subdirectory for utility objects and dependency files.
+$(filter $(OBJDIR)/utils/%,$(OBJS)): | $(OBJDIR)/utils
+
 # FOR USER
 $(USER_TARGET): $(USER_OBJS) $(USERDIR)/user.lds | $(BINDIR)
 	$(LD) $(LDFLAGS) -T $(USERDIR)/user.lds -o $@ $(USER_OBJS)
 
-$(OBJDIR) $(BINDIR):
+$(OBJDIR) $(OBJDIR)/utils $(BINDIR):
 	mkdir -p $@
 
 $(KERNELBIN): $(TARGET)
@@ -106,6 +110,13 @@ $(INITBIN): $(USER_TARGET) | $(BINDIR)
 .PHONY: all
 all: $(KERNELBIN) $(BOOTLOADER) $(INITBIN)
 
+.PHONY: check-heap
+check-heap: $(OBJDIR)/check-heap
+	$<
+
+$(OBJDIR)/check-heap: checks/min_heap.c kernel/utils/min_heap.c kernel/utils/min_heap.h kernel/utils/container.h | $(OBJDIR)
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror $(filter %.c,$^) -o $@
+
 .PHONY: check-vm
 check-vm:
 	python3 checks/run_vm.py --bochs "$(BOCHS)" --cpus $(CPUS)
@@ -113,6 +124,34 @@ check-vm:
 .PHONY: check-sched
 check-sched:
 	python3 checks/run_vm.py --sched --bochs "$(BOCHS)" --cpus $(CHECK_CPUS)
+
+.PHONY: experiments
+experiments:
+	python3 -B checks/run_experiments.py --bochs "$(BOCHS)" $(EXPERIMENT_ARGS)
+
+$(OBJDIR)/exp_guest_%.o: checks/exp_%.c | $(OBJDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BINDIR)/exp_%.elf: $(OBJDIR)/exp_guest_%.o $(OBJDIR)/lib_user.o $(OBJDIR)/printf_user.o $(OBJDIR)/string_user.o $(USERDIR)/user.lds | $(BINDIR)
+	$(LD) $(LDFLAGS) -T $(USERDIR)/user.lds -o $@ $(filter %.o,$^)
+
+$(BINDIR)/exp_%.bin: $(BINDIR)/exp_%.elf
+	$(OBJCOPY) $(CPFLAGS) -O binary $< $@
+
+.PHONY: check-pager pagercheck
+check-pager:
+	python3 -B checks/run_vm.py --pager --bochs "$(BOCHS)" --cpus $(CHECK_CPUS)
+
+pagercheck: $(BINDIR)/pagercheck.bin
+
+$(OBJDIR)/pagercheck.o: checks/pager.c | $(OBJDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BINDIR)/pagercheck.elf: $(OBJDIR)/pagercheck.o $(OBJDIR)/lib_user.o $(OBJDIR)/printf_user.o $(OBJDIR)/string_user.o $(USERDIR)/user.lds | $(BINDIR)
+	$(LD) $(LDFLAGS) -T $(USERDIR)/user.lds -o $@ $(filter %.o,$^)
+
+$(BINDIR)/pagercheck.bin: $(BINDIR)/pagercheck.elf
+	$(OBJCOPY) $(CPFLAGS) -O binary $< $@
 
 .PHONY: vmcheck
 vmcheck: $(BINDIR)/vmcheck.bin
@@ -174,4 +213,5 @@ clean:
 # clean: 
 # 	rm -f *.o system kernel.bin
 
--include $(DEPS) $(USER_DEPS) $(OBJDIR)/vmcheck.d $(OBJDIR)/schedcheck.d
+-include $(DEPS) $(USER_DEPS) $(OBJDIR)/vmcheck.d $(OBJDIR)/schedcheck.d $(OBJDIR)/pagercheck.d
+-include $(addprefix $(OBJDIR)/exp_guest_,$(addsuffix .d,memory sched tlb))

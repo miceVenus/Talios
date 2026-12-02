@@ -1,5 +1,7 @@
 #include "fat32.h"
 #include "disk.h"
+#include "buffer_cache.h"
+#include "swap.h"
 #include "lib.h"
 #include "printk.h"
 #include "memory.h"
@@ -39,19 +41,10 @@ index_node_operations FAT32_inode_ops = {
     .rename     = &fat32_rename,
 };
 
-// disk_partition_table dpt;
-// disk_boot_sector dbs;
-// FAT32_FSInfo fs_info;
-
-// unsigned long fat1_start_sector;
-// unsigned long fat2_start_sector;
-// unsigned long fst_data_sector;
-// unsigned long byte_per_clus;
-
 extern super_block *fsb;
-
-void ListInit(struct List *list);
-
+/* File growth may update a FAT entry and a directory sector shared by
+ * different inodes. Ordinary overwrites keep their per-inode concurrency. */
+static semaphore_t fat_allocation;
 
 struct file_system_type FAT32_filesystem = {
     .name = "FAT32",
@@ -107,7 +100,7 @@ static long find_free_cluster(FAT32_sb_info *sb){
     unsigned long limit = cluster_limit(sb);
     long result = -ENOSPC;
     for(unsigned long i = 0; i < sb->sec_per_fat && i * per_sector < limit; i++){
-        if(!ide_transfer(ATA_READ_CMD, sb->fat1_start_sector + i, 1, (unsigned char *)entries)){
+        if(!buffer_transfer(ATA_READ_CMD, sb->fat1_start_sector + i, 1, (unsigned char *)entries)){
             result = -EIO;
             break;
         }
@@ -130,7 +123,7 @@ static long next_cluster(FAT32_sb_info *sb, unsigned long cluster){
     if(!entries) return -ENOMEM;
     unsigned long per_sector = sb->byte_per_sec / sizeof(*entries);
     long next = -EIO;
-    if(ide_transfer(ATA_READ_CMD, sb->fat1_start_sector + cluster / per_sector, 1, (unsigned char *)entries)){
+    if(buffer_transfer(ATA_READ_CMD, sb->fat1_start_sector + cluster / per_sector, 1, (unsigned char *)entries)){
         next = entries[cluster % per_sector] & 0x0fffffff;
         if(next >= 0x0ffffff8) next = 0;
         else if(next < 2 || (unsigned long)next >= cluster_limit(sb)) next = -EIO;
@@ -144,13 +137,13 @@ static int set_cluster(FAT32_sb_info *sb, unsigned long cluster, unsigned int va
     if(!entries) return -ENOMEM;
     unsigned long per_sector = sb->byte_per_sec / sizeof(*entries);
     unsigned long sector = sb->fat1_start_sector + cluster / per_sector;
-    int ok = ide_transfer(ATA_READ_CMD, sector, 1, (unsigned char *)entries);
+    int ok = buffer_transfer(ATA_READ_CMD, sector, 1, (unsigned char *)entries);
     if(ok){
         unsigned int *entry = &entries[cluster % per_sector];
         *entry = (*entry & 0xf0000000) | value;
         /* Publish the link in the primary table after writing its mirrors. */
         for(unsigned long copy = sb->fat_num; copy && ok; copy--)
-            ok = ide_transfer(ATA_WRITE_CMD, sector + (copy - 1) * sb->sec_per_fat, 1, (unsigned char *)entries);
+            ok = buffer_transfer(ATA_WRITE_CMD, sector + (copy - 1) * sb->sec_per_fat, 1, (unsigned char *)entries);
     }
     kfree(entries);
     return ok ? 0 : -EIO;
@@ -183,7 +176,7 @@ dir_entry* fat32_lookup(index_node* parent_inode, dir_entry * dir){
 
     while(clus > 0){
         lba = CLUS_TO_LBA(fsb_info->fst_data_sector, clus, fsb_info->sec_per_clus);
-        if(!ide_transfer(ATA_READ_CMD, lba, fsb_info->sec_per_clus, (unsigned char*)disk_buf)){ kfree(disk_buf); return NULL; }
+        if(!buffer_transfer(ATA_READ_CMD, lba, fsb_info->sec_per_clus, (unsigned char*)disk_buf)){ kfree(disk_buf); return NULL; }
         entry = (FAT32_Directory*)disk_buf;
 
         for(unsigned long i = 0; i < fsb_info->byte_per_clus / sizeof(FAT32_Directory); i++){
@@ -267,7 +260,7 @@ int fat32_readdir(file *filp, char *buf, filldir_t filler){
         cluster = next_cluster(sb, cluster);
     while(cluster > 0){
         unsigned long lba = CLUS_TO_LBA(sb->fst_data_sector, cluster, sb->sec_per_clus);
-        if(!ide_transfer(ATA_READ_CMD, lba, sb->sec_per_clus, (unsigned char *)block)){
+        if(!buffer_transfer(ATA_READ_CMD, lba, sb->sec_per_clus, (unsigned char *)block)){
             rc = -EIO;
             break;
         }
@@ -337,15 +330,15 @@ static int fat32_file_io(file *filp, char *buf, unsigned long count, long *posit
             if(cluster < 0){ err = cluster; break; }
             if(!prev) info->first_cluster = cluster;
             memset(block, 0, size);
-        }else{
+        }else if(!write || offset || count - done < size){
             unsigned long lba = CLUS_TO_LBA(sb->fst_data_sector, cluster, sb->sec_per_clus);
-            if(!ide_transfer(ATA_READ_CMD, lba, sb->sec_per_clus, (unsigned char *)block)) break;
+            if(!buffer_transfer(ATA_READ_CMD, lba, sb->sec_per_clus, (unsigned char *)block)) break;
         }
         unsigned long bytes = min(size - offset, count - done);
         if(write){
             memcopy(buf + done, block + offset, bytes);
             unsigned long lba = CLUS_TO_LBA(sb->fst_data_sector, cluster, sb->sec_per_clus);
-            if(!ide_transfer(ATA_WRITE_CMD, lba, sb->sec_per_clus, (unsigned char *)block)) break;
+            if(!buffer_transfer(ATA_WRITE_CMD, lba, sb->sec_per_clus, (unsigned char *)block)) break;
         }else{
             memcopy(block + offset, buf + done, bytes);
         }
@@ -375,7 +368,12 @@ int fat32_read(file *filp, char *buf, unsigned long count, long *position){
 }
 
 int fat32_write(file *filp, char *buf, unsigned long count, long *position){
-    return fat32_file_io(filp, buf, count, position, 1);
+    int grows = *position >= 0 && ((unsigned long)*position > filp->dentry->dir_node->file_size ||
+                     count > filp->dentry->dir_node->file_size - (unsigned long)*position);
+    if(grows) semaphore_acquire(&fat_allocation);
+    int rc = fat32_file_io(filp, buf, count, position, 1);
+    if(grows) semaphore_release(&fat_allocation);
+    return rc;
 }
 
 int fat32_close(index_node *inode, file *filp){ return 0; }
@@ -416,7 +414,7 @@ super_block * fat32_read_superblock(disk_partition_table_entry *dpte, void *buf)
     
 
     FAT32_FSInfo * fs_info = (FAT32_FSInfo*)kmalloc(sizeof(FAT32_FSInfo), 0);
-    ide_transfer(ATA_READ_CMD, dpte->start_lba + fbs->BPB_FSInfo, 1, (unsigned char *)fs_info);
+    buffer_transfer(ATA_READ_CMD, dpte->start_lba + fbs->BPB_FSInfo, 1, (unsigned char *)fs_info);
     private_sb_info->fs_info                = fs_info;
 
     fsb->private_sb_info = (void *)private_sb_info;
@@ -479,7 +477,7 @@ int fat32_write_inode(index_node *inode){
     FAT32_Directory * buf = kmalloc(sb_info->byte_per_clus, 0);
     if(!buf) return -ENOMEM;
     unsigned long lba = CLUS_TO_LBA(sb_info->fst_data_sector, inode_info->dentry_location, sb_info->sec_per_clus);
-    if(!ide_transfer(ATA_READ_CMD, lba, sb_info->sec_per_clus, (unsigned char *)buf)){
+    if(!buffer_transfer(ATA_READ_CMD, lba, sb_info->sec_per_clus, (unsigned char *)buf)){
         kfree(buf);
         return -EIO;
     }
@@ -490,12 +488,12 @@ int fat32_write_inode(index_node *inode){
     tentry->dir_wrt_date = inode_info->write_date;
     tentry->dir_wrt_time = inode_info->write_time;
 
-    int ok = ide_transfer(ATA_WRITE_CMD, lba, sb_info->sec_per_clus, (unsigned char *)buf);
+    int ok = buffer_transfer(ATA_WRITE_CMD, lba, sb_info->sec_per_clus, (unsigned char *)buf);
     kfree(buf);
     return ok ? 0 : -EIO;
 }
 
-int fat32_truncate(index_node *inode){
+static int truncate_clusters(index_node *inode){
     FAT32_inode_info *info = inode->private_index_info;
     FAT32_sb_info *sb = inode->sb->private_sb_info;
     long cluster = info->first_cluster;
@@ -519,38 +517,25 @@ int fat32_truncate(index_node *inode){
 }
 
 
-void DISK1_FAT32_FS_INIT(){
+int fat32_truncate(index_node *inode){
+    semaphore_acquire(&fat_allocation);
+    int rc = truncate_clusters(inode);
+    semaphore_release(&fat_allocation);
+    return rc;
+}
 
-    
-    unsigned char buf[512] = {0};
-
-    ide_transfer(ATA_READ_CMD, 0, 1, buf);
+void DISK1_FAT32_FS_INIT(void){
+    unsigned char buf[512];
+    semaphore_init(&fat_allocation, 1);
+    buffer_cache_init();
+    if(!buffer_transfer(ATA_READ_CMD, 0, 1, buf)) return;
+    /* Talios boots from a whole-volume FAT32 image. Its boot code may
+     * overlap the conventional MBR partition table at offset 446. */
+    disk_partition_table_entry volume = {0};
+    disk_boot_sector *boot = (disk_boot_sector *)buf;
+    volume.total_sectors = boot->BPB_TotSec32;
     register_filesystem(&FAT32_filesystem);
-    mount_fs(FAT32_filesystem.name, &((disk_partition_table*)buf)->DPTE[0], buf);
- 
-    // dir_entry * dentry = path_walk("/SJKLDJLK/shdadhajskh/SAD/LLLKSNNMM.txt", 0);
-    // ColorPrintfk(BLUE, BLACK, "entry.dir_name: %s\n", dentry->name);
-
-    // ide_transfer(ATA_READ_CMD, 0, 1, buf);
-    // dpt = *(disk_partition_table*)buf;
-    // ColorPrintfk(BLUE, BLACK, "dpt bs_trailsignature: %x\n", dpt.bs_trailsignature);
-
-    // memset(buf, 0, 512);
-    // ide_transfer(ATA_READ_CMD, dpt.DPTE[0].start_lba, 1, buf);
-    // dbs = *(disk_boot_sector*)buf;
-    // ColorPrintfk(BLUE, BLACK, "dbs BS_FileSysType: %d\n", dbs.BPB_SecsPerClus);
-
-    // memset(buf, 0, 512);
-    // ide_transfer(ATA_READ_CMD, dpt.DPTE[0].start_lba + dbs.BPB_FSInfo, 1, buf);
-    // fs_info = *(FAT32_FSInfo*)buf;
-    // ColorPrintfk(BLUE, BLACK, "fs_info free_count: %d\n", fs_info.free_count);
-
-    // fat1_start_sector   = dpt.DPTE[0].start_lba + dbs.BPB_RsvdSecCnt;
-    // fat2_start_sector   = fat1_start_sector + dbs.BPB_FATsz32;
-    // fst_data_sector     = fat1_start_sector + (dbs.BPB_FATsz32 * dbs.BPB_NumFATs);
-    // byte_per_clus       = dbs.BPB_BytesPerSec * dbs.BPB_SecsPerClus;
-
-    // FAT32_Directory entry;
-    // path_walk(&entry, "/SJKLDJLK/shdadhajskh/SAD/LLLKSNNMM.txt", 0);
-    // ColorPrintfk(BLUE, BLACK, "entry.dir_name: %s\n", entry.dir_name);
+    mount_fs(FAT32_filesystem.name, &volume, buf);
+    if(boot->BPB_BytesPerSec == 512 && boot->BPB_TotSec32)
+        swap_probe(boot->BPB_TotSec32);
 }

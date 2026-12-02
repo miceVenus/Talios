@@ -17,3 +17,8 @@ SYSCALL_COMMON(__NR_mmap, sys_mmap)
 SYSCALL_COMMON(__NR_munmap, sys_munmap)
 SYSCALL_COMMON(__NR_msync, sys_msync)
 SYSCALL_COMMON(__NR_exit, sys_exit)
+#ifdef TALIOS_EXPERIMENT
+SYSCALL_COMMON(__NR_exp_memory, sys_exp_memory)
+SYSCALL_COMMON(__NR_exp_sched, sys_exp_sched)
+SYSCALL_COMMON(__NR_exp_tlb, sys_exp_tlb)
+#endif

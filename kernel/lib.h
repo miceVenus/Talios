@@ -1,6 +1,7 @@
 #ifndef LIB_H
 #define LIB_H
 
+#include "utils/list.h"
 
 #ifndef uintptr_t
 typedef unsigned long uintptr_t;
@@ -84,14 +85,6 @@ static inline void irq_restore(unsigned long flags){
 #define max(value1, value2) ((value1) >= (value2) ? (value1) : (value2))
 #define min(value1, value2) ((value1) >= (value2) ? (value2) : (value1))
 
-#define ContainerOf(ptr, type, member) \
-    ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
-
-struct List{
-    struct List *prev;
-    struct List *next;
-};
-
 static inline void wrmsr(unsigned long addr, unsigned long content){
     __asm__ volatile("wrmsr "::"c"(addr), "d"(content >> 32), "a"(content & 0xffffffff));
 }
@@ -141,61 +134,6 @@ static inline long verify_area(unsigned char * area, unsigned long size){
     unsigned long addr = (unsigned long)area;
     return addr < (1UL << 47) && size <= (1UL << 47) - addr;
 }
-
-inline struct List* list_search(const struct List *head, const struct List *tar){
-    struct List *ptr = head->next;
-    while(ptr != head){
-        if(ptr == tar) return ptr;
-        ptr = ptr->next;
-    }
-    return NULL;
-}
-
-inline void ListInit(struct List *list){
-    list->prev = list;
-    list->next = list;
-}
-
-inline void ListForeAdd(struct List *new, struct List *list){
-
-    new->next = list;
-    new->prev = list->prev;
-    list->prev->next = new;
-    list->prev = new;
-
-}
-
-inline void ListBackAdd(struct List *list, struct List *new){
-    
-    new->prev = list;
-    new->next = list->next;
-    list->next->prev = new;
-    list->next = new;
-}
-
-inline struct List* ListNext(struct List *list){
-    return list->next;
-}
-
-inline struct List* ListPrev(struct List *list){
-    return list->prev;
-}
-
-inline int ListIsEmpty(struct List *list){
-    if(list -> next == list && list -> prev == list)
-        return 1;
-    return 0;
-}
-
-inline int ListDelete(struct List *list){
-    list->prev->next = list->next;
-    list->next->prev = list->prev;
-    
-    list->prev = list;
-    list->next = list;
-    return 1;
-}
-
 
 inline unsigned long get_rflags()
 {

@@ -39,7 +39,7 @@ Long Mode，初始化基础内核子系统，挂载 FAT32 磁盘镜像，并通�
 - 中断系统：IRQ 描述符表、APIC/IOAPIC 控制器钩子、IRQ 注册和中断入口桩。
 - 定时器：HPET 中断、CMOS 时间读取、`jiffies`、timer list 和 timer softirq。
 - 内存管理以 4 KiB 伙伴分配器管理物理页，并向内核提供连续 2 MiB 块和 slab 对象。用户地址空间通过 VMA 管理堆、程序、栈和映射。
-- 所有 CPU 从全局进程表选择可运行任务，支持定时抢占、进程迁移、内核线程、`fork`、`vfork` 和 `execve`。
+- 所有 CPU 从共享就绪最小堆选择可运行任务，支持定时抢占、进程迁移、内核线程、`fork`、`vfork` 和 `execve`。
 - 系统调用：`sysenter`/`sysexit` 路径，系统调用表包含 `putstring`、`open`、`close`、`read`、`write`、`lseek`、`fork`、`vfork`、`execve`、`brk`、`mmap`、`munmap`、`msync` 和 `exit`。
 - 存储设备：软驱控制器代码、可选 DMA 模式、ATA LBA48 读写请求队列、IRQ 完成处理和 FAT32 集成。
 - 用户任务可以阻塞读取 PS/2 键盘扫描码。键盘 IRQ 将输入放入缓冲区并唤醒读者。
@@ -53,11 +53,19 @@ Long Mode，初始化基础内核子系统，挂载 FAT32 磁盘镜像，并通�
 
 用户程序包含 `user/mman.h` 后，可以用 `MAP_PRIVATE` 或 `MAP_SHARED` 建立匿名映射或 FAT32 普通文件映射。文件偏移量以字节计，须按 4 KiB 对齐。关闭 fd 后映射仍然有效。文件末页内超出长度的字节读作零，访问整个落在文件末尾以外的页会终止当前用户任务。`MAP_FIXED` 替换指定范围，`munmap` 支持部分解除，`msync(addr, len, MS_SYNC)` 可以同步写回共享文件页。
 
-地址空间和映射缓存共用一把可以在等待磁盘 I/O 时睡眠的锁。内核修改驻留页的权限或解除映射时，会向仍在运行该地址空间的其他 CPU 发送 TLB 失效 IPI，收到确认后才回收旧页。普通文件的 `read` 和 `write` 与共享映射看到相同的页内容。
+普通 4 KiB 物理页从当前 CPU 的空闲页缓存分配，批量补充和归还时才进入对应内存区的伙伴分配器。Slab 按对象大小分别加锁。每个用户地址空间创建时绑定到固定锁分片，任务迁移后沿用原分片。VMA 增删和回收扫描由布局锁协调，涉及多个地址空间时按分片编号加锁。修改映射权限或解除映射时，内核等待相关 CPU 确认 TLB 失效后才复用物理页。
+
+普通文件的 `read`、`write` 和共享映射使用同一份文件页内容。物理页供应低于水位时，内核按 Clock 的第二次机会规则回收，根据页表的 Accessed 位和普通文件 I/O 记录的访问决定是否跳过候选页。干净文件页可直接丢弃，共享文件脏页撤销各别名的写权限后写回。启用交换区后，私有匿名页、文件映射的私有 COW 副本和共享匿名页也可换出。随后访问会按需从文件或交换区读回。
+
+FAT32 的扇区读写通过 32 个哈希桶，每桶容纳 4 个 512 字节扇区，各桶独立加睡眠锁并按 LRU 淘汰。扇区写采用直写，交换 I/O 按 4 KiB 页直接访问 ATA。要启用匿名页交换，使用下面的命令从现有的整卷 FAT32 镜像生成一份新镜像，再把 Bochs 的 `ata1-master` 指向新文件。内核只使用卷末带 `TALSWAP1` 标记且大小校验通过的区域。
+
+```sh
+python3 checks/swap_image.py bin/fat32disk.img bin/fat32-with-swap.img --mib 64
+```
 
 ## 多核调度
 
-每个 CPU 选择虚拟运行时间最小的就绪任务。全局表锁保护遍历和选择，任务锁保护 CPU 归属和内核栈交接。调度器在切换前释放表锁，旧任务的锁一直持有到 CPU 在新栈上运行。此后其他 CPU 才能接手旧任务，已退出任务的栈也在这里回收。
+全局进程链表用于登记任务和退出时的父子关系维护。调度器另外维护就绪最小堆，以虚拟运行时间排序，同分时先入堆者优先。看堆顶为 O(1)，领取任务并恢复堆序为 O(log R)，R 为就绪任务数。虚拟时间基线由堆顶及各核运行中的普通任务决定，每次 tick 只需检查 O(C) 个 CPU。表锁保护入堆和领取，任务锁保护 CPU 归属和内核栈交接。调度器在切换前释放表锁，旧任务的锁一直持有到 CPU 在新栈上运行。此后其他 CPU 才能接手旧任务，已退出任务的栈也在这里回收。
 
 HPET 以 100 Hz 触发 BSP，并通过 IPI 驱动其他 CPU 的时间片。新任务从父进程的虚拟运行时间和全局基线中较大的一项起步。阻塞任务唤醒后最多领先基线一个按优先级加权的 tick。每个 CPU 都有自己的空闲任务，检查就绪状态后执行 `sti; hlt`，新工作通过 IPI 唤醒空闲核。
 
@@ -83,6 +91,8 @@ make debug
 
 `assmble.sh` 会通过 `sudo mount` 挂载镜像，把 `loader.bin`、`kernel.bin` 和 `init.bin` 拷贝进 FAT 镜像，并用 `fsck.vfat` 检查 boot 镜像。
 
+`make check-heap` 用宿主 C 编译器验证最小堆的插入、任意节点删除和弹出堆顶，每一步都检查堆序及节点归属。
+
 运行虚拟内存回归需要 Python 3、`mkfs.fat`、`stdbuf` 和带 `nogui` 插件的 Bochs。
 
 ```sh
@@ -98,12 +108,21 @@ make check-sched
 make check-sched BOCHS=/path/to/bochs CHECK_CPUS="2 4"
 ```
 
+页面置换压力回归使用 64 MiB 客体。每种核数分别引导 64 MiB 和 1 MiB 交换区的临时镜像，检查文件页回收、匿名页换入换出、带交换页的 `fork`、交换区耗尽后的 `ENOMEM` 以及桶内 LRU。测试还会为私有页换出、共享匿名页换出和文件页 `msync` 注入写入错误，核对重试后的内容。宿主会重新读取镜像，核对共享文件页的首尾字节。
+
+```sh
+make check-pager BOCHS=/path/to/bochs CHECK_CPUS="1 2 4 8"
+```
+
+运行 `make experiments BOCHS=/path/to/bochs` 可测量稀疏映射与 COW、同优先级任务的多核调度，以及远端 TLB 失效延迟。实验方法、实测数据和分项复跑命令见[实验报告](experiments/README.md)。
+
 在 Bochs 3.0 中复现 16 CPU 回归时，如果模拟器启动时报告 `register_timer: too many registered timers`，可将 Bochs 源码 `pc_system.h` 中的 `BX_MAX_TIMERS` 从 64 改为 256 并重新构建。
 
 ## 仓库结构
 
 - `bootloader/`：BIOS 启动扇区、FAT12 辅助代码和二级加载器。
 - `kernel/`：内核主体、架构相关代码、驱动、VFS、FAT32、调度器、内存管理、异常、中断和系统调用。
+- `kernel/utils/` 提供侵入式链表、最小堆和位图操作。使用者负责节点生命周期和并发访问。
 - `user/`：用户态运行库、系统调用 ABI 包装、malloc、头文件和 demo init 进程。
 - `makefile`：内核、bootloader 和用户态镜像的构建规则。
 - `bochsrc.floppy`：Bochs 配置，使用软盘启动镜像和 FAT32 ATA 磁盘镜像。
@@ -116,7 +135,7 @@ make check-sched BOCHS=/path/to/bochs CHECK_CPUS="2 4"
 - VFS 使用全局根挂载，文件对象有引用计数，目录项和 inode 的回收仍待完善。
 - 进程退出会释放映射和文件引用，`wait` 和信号投递仍待实现。
 - `execve()` 在固定地址按需映射平坦二进制。ELF、argv/envp 和动态链接仍待实现。
-- 调度器选取任务时会持有全局表锁并线性扫描进程，CPU 数量和可运行任务数量增加时，这段临界区会带来竞争。
+- 调度器入队和领取任务仍使用一把共享锁，多核同时调度时会竞争这把锁。
 - `interrupt.c` 中 IRQ 处理路径被标为未完成，嵌套中断、抢占、错误处理和控制器边界情况还需要继续加固。
 - framebuffer 控制台只有基础绘制，滚屏、跨行退格、自动分辨率发现和更完整的终端行为还没完成。
 - 磁盘和软驱驱动已经能支持当前镜像 I/O 实验，但 open/close/ioctl、错误恢复、缓存/缓冲区管理和设备发现仍不完整。

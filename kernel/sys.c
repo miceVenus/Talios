@@ -161,10 +161,7 @@ unsigned long sys_lseek(int fd, long offset, int whence){
     file *filp = get_fd(fd);
     if(!filp) return -EBADF;
     if(whence < 0 || whence >= SEEK_MAX || !filp->f_ops->lseek) return -EINVAL;
-    vm_lock();
-    long pos = filp->f_ops->lseek(filp, offset, whence);
-    vm_unlock();
-    return pos;
+    return vm_file_seek(filp, offset, whence);
 }
 
 unsigned long sys_fork(){

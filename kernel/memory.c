@@ -5,19 +5,7 @@
 #include "errno.h"
 #include "vma.h"
 #include "mmap.h"
-
-void ListInit(struct List *list);
-
-void ListForeAdd(struct List *new, struct List *list);
-void ListBackAdd(struct List *List, struct List *new);
-int ListDelete(struct List *list);
-
-struct List* ListNext(struct List *list);
-
-int ListIsEmpty(struct List* list);
-struct List* list_search(const struct List *head, const struct List *tar);
-
-
+#include "utils/bitmap.h"
 
 struct GlobalMemManager MMS;
 
@@ -34,28 +22,7 @@ unsigned long ZoneUnmapedIndex;
 static void reserve_phys_range(unsigned long start, unsigned long end,
                                unsigned long attr);
 
-struct SlabCache KmallocSlabSet[KMALLOC_SLAB_SIZE] = {
-  {0x20, 0, 0, NULL, NULL, NULL, NULL},
-  {0x40, 0, 0, NULL, NULL, NULL, NULL},
-  {0x80, 0, 0, NULL, NULL, NULL, NULL},
-  {0x100, 0, 0, NULL, NULL, NULL, NULL},
-
-  {0x200, 0, 0, NULL, NULL, NULL, NULL},
-  {0x400, 0, 0, NULL, NULL, NULL, NULL},
-  {0x800, 0, 0, NULL, NULL, NULL, NULL},
-  {0x1000, 0, 0, NULL, NULL, NULL, NULL},
-
-  {0x2000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x4000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x8000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x10000, 0, 0, NULL, NULL, NULL, NULL},
-
-  {0x20000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x40000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x80000, 0, 0, NULL, NULL, NULL, NULL},
-  {0x100000, 0, 0, NULL, NULL, NULL, NULL},
-};
-
+static struct SlabCache KmallocSlabSet[KMALLOC_SLAB_SIZE];
 
 struct Slab* CreatSlab(unsigned long size, int ZoneSelector){
     if(!size || size > PAGE_2M_SIZE) return NULL;
@@ -67,7 +34,7 @@ struct Slab* CreatSlab(unsigned long size, int ZoneSelector){
 
     ListInit(&(slab->list));
     slab->ColorCount = slab->FreeCount = PAGE_2M_SIZE / size;
-    slab->ColorLength   = BITS_MAP_LENGTH(slab->FreeCount);
+    slab->ColorLength   = bitmap_word_count(slab->FreeCount);
     slab->ColorMap      = (unsigned long*)kmalloc(sizeof(unsigned long) * slab->ColorLength, 0);
 
     if(!(slab->ColorMap)) {kfree(slab); return NULL;}
@@ -125,85 +92,85 @@ int DeleteSlabCache(struct SlabCache *SC){
     return 1;
 }
 
-void * AllocSlab(struct SlabCache *SC, unsigned long arg){
-
-    struct Slab *slab;
-    if(SC->TotalFree == 0){
-        slab = CreatSlab(SC->size, ZONE_NORMAL_INDEX);
-        if(slab == NULL) {ColorPrintfk(RED, BLACK, "CreatSlab Fail In AllocSlab\n"); return NULL;}
-        ListBackAdd(&SC->CachePool->list, &slab->list);
-        SC->TotalFree += slab->FreeCount;
-    }
-
-    slab = SC->CachePool;
-
+static void *take_slab_slot(struct SlabCache *cache){
+    struct Slab *slab = cache->CachePool;
     do{
-        if(slab->FreeCount == 0){
-            slab = ContainerOf(ListNext(&slab->list), struct Slab, list);
-            continue;
-        }else{
-            for(unsigned long i = 0; i < slab->ColorCount; i++){
-                if(*(slab->ColorMap + (i >> 6)) == 0xffffffffffffffff){
-                    i += 63;
-                    continue;
-                };
-                if((*(slab->ColorMap + (i >> 6)) & (1UL << i % 64)) == 0){
-                    *(slab->ColorMap + (i >> 6)) |= (1UL << (i % 64));
-                    slab->FreeCount--;
-                    slab->UsingCount++;
-
-                    SC->TotalFree--;
-                    SC->TotalUse++;
-
-                    void *Vaddr = (void *)((unsigned long)slab->Vaddress + (i * SC->size));
-                    if(SC->Constructor != NULL) return SC->Constructor(Vaddr, arg);
-                    else return Vaddr;
-                }
+        if(slab->FreeCount){
+            unsigned long index = bitmap_first_clear(slab->ColorMap, slab->ColorCount);
+            if(index < slab->ColorCount){
+                bitmap_set(slab->ColorMap, index);
+                slab->FreeCount--;
+                slab->UsingCount++;
+                cache->TotalFree--;
+                cache->TotalUse++;
+                return (char *)slab->Vaddress + index * cache->size;
             }
         }
-        slab = ContainerOf(ListNext(&slab->list), struct Slab, list);
-    }while(slab != SC->CachePool);
-
-    ColorPrintfk(RED, BLACK, "There Is No Slap Could Be Alloc\n");
+        slab = ContainerOf(slab->list.next, struct Slab, list);
+    }while(slab != cache->CachePool);
     return NULL;
 }
 
-int FreeSlab(struct SlabCache *SC, void *Vaddress, unsigned long arg){
+static long slab_slot(struct SlabCache *cache, struct Slab *slab, void *ptr){
+    unsigned long offset = (unsigned long)ptr - (unsigned long)slab->Vaddress;
+    if(offset >= PAGE_2M_SIZE || offset % cache->size) return -1;
+    unsigned long i = offset / cache->size;
+    if(i >= slab->ColorCount || !bitmap_test(slab->ColorMap, i)) return -1;
+    return i;
+}
 
-    struct Slab *slab;
+static void release_slab_slot(struct SlabCache *cache, struct Slab *slab, unsigned long i){
+    bitmap_clear(slab->ColorMap, i);
+    slab->FreeCount++;
+    slab->UsingCount--;
+    cache->TotalFree++;
+    cache->TotalUse--;
+}
 
-    slab = SC->CachePool;
-    unsigned long index = 0;
+void *AllocSlab(struct SlabCache *cache, unsigned long arg){
+    unsigned long irq = spin_lock_irqsave(&cache->lock);
+    if(!cache->TotalFree){
+        struct Slab *slab = CreatSlab(cache->size, ZONE_NORMAL_INDEX);
+        if(slab){
+            ListBackAdd(&cache->CachePool->list, &slab->list);
+            cache->TotalFree += slab->FreeCount;
+        }
+    }
+    void *ptr = take_slab_slot(cache);
+    spin_unlock_irqrestore(&cache->lock, irq);
+    return ptr && cache->Constructor ? cache->Constructor(ptr, arg) : ptr;
+}
 
+int FreeSlab(struct SlabCache *cache, void *ptr, unsigned long arg){
+    unsigned long irq = spin_lock_irqsave(&cache->lock);
+    struct Slab *slab = cache->CachePool;
     do{
-        if(slab->Vaddress <= Vaddress && ((unsigned long)(Vaddress - slab->Vaddress) < PAGE_2M_SIZE)){
-            index = (unsigned long)(Vaddress - slab->Vaddress) / SC->size;
-            if((unsigned long)(Vaddress - slab->Vaddress) % SC->size || index >= slab->ColorCount ||
-               !(slab->ColorMap[index >> 6] & (1UL << (index % 64)))) return 0;
-            slab->ColorMap[index >> 6] &= ~(1UL << (index % 64));
-            slab->FreeCount++;
-            slab->UsingCount--;
-
-            SC->TotalFree++;
-            SC->TotalUse--;
-
-            void *Vaddr = (void *)((unsigned long)slab->Vaddress + (index * SC->size));
-            if(SC->Destructor != NULL) SC->Destructor(Vaddr, arg);
-
-            if(slab != SC->CachePool && !slab->UsingCount && SC->TotalFree >= slab->ColorCount * 3 / 2){
-                SC->TotalFree -= slab->ColorCount;
+        long index = slab_slot(cache, slab, ptr);
+        if(index >= 0){
+            /* The caller's live slot pins this slab while its destructor runs. */
+            if(cache->Destructor){
+                spin_unlock_irqrestore(&cache->lock, irq);
+                cache->Destructor(ptr, arg);
+                irq = spin_lock_irqsave(&cache->lock);
+            }
+            release_slab_slot(cache, slab, index);
+            int empty = slab != cache->CachePool && !slab->UsingCount &&
+                        cache->TotalFree >= slab->ColorCount * 3 / 2;
+            if(empty){
+                cache->TotalFree -= slab->ColorCount;
                 ListDelete(&slab->list);
+            }
+            spin_unlock_irqrestore(&cache->lock, irq);
+            if(empty){
                 kfree(slab->ColorMap);
                 FreePage(slab->page, 1);
                 kfree(slab);
             }
             return 1;
-        }else{
-            slab = ContainerOf(ListNext(&slab->list), struct Slab, list);
         }
-    }while(slab != SC->CachePool);
-
-    ColorPrintfk(RED, BLACK, "Error In FreeSlab() Address Is Illegal\n");
+        slab = ContainerOf(slab->list.next, struct Slab, list);
+    }while(slab != cache->CachePool);
+    spin_unlock_irqrestore(&cache->lock, irq);
     return 0;
 }
 
@@ -212,12 +179,13 @@ unsigned long SlabCacheInit(){
     unsigned long StartAddr = MEM_GAP_ALIGN(MMS.EndStruct);
     
     for(int i = 0; i < KMALLOC_SLAB_SIZE; i++){
+        KmallocSlabSet[i].size = 32UL << i;
         struct Slab *CachePool  = (struct Slab*)StartAddr;
         CachePool->ColorCount   = PAGE_2M_SIZE / KmallocSlabSet[i].size;
         CachePool->UsingCount   = 0;
         CachePool->FreeCount    = CachePool->ColorCount;
         ListInit(&CachePool->list);
-        CachePool->ColorLength  = BITS_MAP_LENGTH(CachePool->ColorCount);
+        CachePool->ColorLength  = bitmap_word_count(CachePool->ColorCount);
         CachePool->ColorMap     = (unsigned long*)(StartAddr + sizeof(struct Slab));
         memset(CachePool->ColorMap, 0, CachePool->ColorLength * sizeof(unsigned long));
 
@@ -246,6 +214,8 @@ unsigned long SlabCacheInit(){
         reserve_phys_range(Physical, Physical + PAGE_2M_SIZE,
                            PATTR(PG_PTABLE_MAPPED) | PATTR(PG_KERNEL_INIT) |
                            PATTR(PG_KERNEL));
+        page->slab = KmallocSlabSet[i].CachePool;
+        page->slab->owner = &KmallocSlabSet[i];
         KmallocSlabSet[i].CachePool->page = page;
         KmallocSlabSet[i].CachePool->Vaddress = (void *)virtual;
     }
@@ -278,93 +248,67 @@ static void reserve_phys_range(unsigned long start, unsigned long end,
 }
 
 
-struct Page *__alloc_pages_slowpath(){
-    ColorPrintfk(RED, BLACK, "slow path is not implemented");
-    return NULL;
+static void link_free_block(struct Zone *zone, struct Page *head, int order){
+    head->free_order = order;
+    ListBackAdd(&zone->free_area[order].free_list, &head->buddy_list);
+    zone->free_area[order].nr_free++;
 }
-struct Page *get_page_from_freelist(struct Zone *zone, unsigned int order, int alloc_flags){
 
-        for(int i = order; i < MAX_ORDER; i++){
-            if(zone->free_area[i].nr_free == 0) continue;
+static void unlink_free_block(struct Zone *zone, struct Page *head, int order){
+    ListDelete(&head->buddy_list);
+    head->free_order = -1;
+    zone->free_area[order].nr_free--;
+}
 
-            // split buddy
-            if(i != order){
-                int ob = i;
-                while(ob > order){
-                    struct List * bigger_block = zone->free_area[ob].free_list.next;
-                    struct Page * block_head = ContainerOf(bigger_block, struct Page, buddy_list);
-                    
-                    ListDelete(zone->free_area[ob].free_list.next);
-                    zone->free_area[ob].nr_free--;
-                    
-                    ListBackAdd(&zone->free_area[ob - 1].free_list, &(block_head + (1 << (ob - 1)))->buddy_list);
-                    ListBackAdd(&zone->free_area[ob - 1].free_list, &block_head->buddy_list);
-
-                    zone->free_area[ob - 1].nr_free += 2;
-
-                    ob--;
-                }
-            }
-            struct Page * page =  ContainerOf(zone->free_area[order].free_list.next, struct Page, buddy_list);
-
-            ListDelete(&page->buddy_list);
-            zone->free_area[order].nr_free--;
-
-            if(page->ZoneStruct){
-                page->ZoneStruct->PageFreeCount  -= (1 << order);
-                page->ZoneStruct->PageUsingCount += (1 << order);
-                page->ZoneStruct->TotalPagesLink += (1 << order);
-
-                for(int j = 0; j < (1 << order); j++){
-                    (page + j)->allocation_order = j ? -1 : (int)order;
-                    (page + j)->RefCount++;
-                    (page + j)->Attribute |= alloc_flags;
-                }
-                return page;
-
-            }
-        }
-
+/* Caller holds the zone lock, or is constructing the boot-time lists. */
+static struct Page *get_page_from_freelist(struct Zone *zone, unsigned int order, unsigned long flags){
+    unsigned int available = order;
+    
+    while(available < MAX_ORDER && !zone->free_area[available].nr_free) 
+        available++;
+    
+    if(available == MAX_ORDER) 
         return NULL;
-}
- 
-struct Page *__alloc_pages(struct Zone *zone, unsigned int order, int alloc_flags){
-
-    struct Page *page = get_page_from_freelist(zone, order, alloc_flags);
-
-    if(!page) page = __alloc_pages_slowpath();
-
-    return page;
-}
-
-void __free_pages_core(struct Page *page, int order){
-
-    // this page should be aligned with (1 << order) block_head
-    struct Zone *zone = page->ZoneStruct;
-    unsigned long page_index = PAGE_4K_INDEX(page->PhyAddr);
-
-    while(order < MAX_ORDER - 1){
-        unsigned long buddy_index = page_index ^ (1 << order);
-        if( buddy_index < PAGE_4K_INDEX(zone->ZoneStartAddr) ||
-            buddy_index >= PAGE_4K_INDEX(zone->ZoneEndAddr)){
-            break;
-        }
-
-        struct Page * buddy_head = MMS.PagesGroup + buddy_index;
-        if(!list_search(&zone->free_area[order].free_list, &buddy_head->buddy_list)){
-            break;
-        }
-        ListDelete(&buddy_head->buddy_list);
-        zone->free_area[order].nr_free--;
-
-        if(buddy_index < page_index) page_index = buddy_index;
-        order++;
+    
+    struct Page *head = ContainerOf(zone->free_area[available].free_list.next, struct Page, buddy_list);
+    
+    unlink_free_block(zone, head, available);
+    
+    while(available > order){
+        available--;
+        link_free_block(zone, head + (1UL << available), available);
     }
 
-    // this is a safe access
-    ListBackAdd(&zone->free_area[order].free_list, &(MMS.PagesGroup + page_index)->buddy_list);
+    unsigned long pages = 1UL << order;
+    
+    __atomic_fetch_sub(&zone->PageFreeCount, pages, __ATOMIC_RELAXED);
+    
+    zone->PageUsingCount += pages;
+    
+    __atomic_fetch_add(&zone->TotalPagesLink, pages, __ATOMIC_RELAXED);
+    
+    for(unsigned long i = 0; i < pages; i++){
+        head[i].allocation_order = i ? -1 : (int)order;
+        head[i].RefCount = 1;
+        head[i].Attribute = flags;
+    }
 
-    zone->free_area[order].nr_free++;
+    return head;
+}
+
+static void __free_pages_core(struct Page *page, int order){
+    struct Zone *zone = page->ZoneStruct;
+    unsigned long index = PAGE_4K_INDEX(page->PhyAddr);
+    while(order < MAX_ORDER - 1){
+        unsigned long buddy = index ^ (1UL << order);
+        if(buddy < PAGE_4K_INDEX(zone->ZoneStartAddr) ||
+           buddy >= PAGE_4K_INDEX(zone->ZoneEndAddr) || MMS.PagesGroup[buddy].free_order != order)
+            break;
+        unlink_free_block(zone, &MMS.PagesGroup[buddy], order);
+        index = min(index, buddy);
+        order++;
+    }
+    link_free_block(zone, &MMS.PagesGroup[index], order);
 }
 
 void __free_pages(struct Page *page, int order){
@@ -373,9 +317,9 @@ void __free_pages(struct Page *page, int order){
 
     __free_pages_core(page, order);
 
-    zone->PageFreeCount  += (1 << order);
+    __atomic_fetch_add(&zone->PageFreeCount, 1UL << order, __ATOMIC_RELAXED);
     zone->PageUsingCount -= (1 << order);
-    zone->TotalPagesLink -= (1 << order);
+    __atomic_fetch_sub(&zone->TotalPagesLink, 1UL << order, __ATOMIC_RELAXED);
 
     for(int j = 0; j < (1 << order); j++){
         (page + j)->allocation_order = -1;
@@ -413,15 +357,52 @@ static unsigned int get_order(unsigned int number){
     return order;
 }
 
-static SpinLock_T buddy_lock, slab_lock;
+enum { 
+    page_batch = 8, 
+    local_limit = 16 
+};
 
-struct Page *alloc_pages(int zone_selector, unsigned int number, unsigned long PageAttr){
+// per-cpu struct with max 16 pages in one cpu
+struct page_pool {
+    SpinLock_T lock;
+    unsigned int count;
+    struct Page *pages[local_limit];
+} __attribute__((aligned(64)));
+
+static struct page_pool local_pages[NR_CPUS];
+
+static void drain_local_pages(void){
+    for(int cpu = 0; cpu < NR_CPUS; cpu++){
+        struct page_pool *pool = &local_pages[cpu];
+        unsigned long flags = spin_lock_irqsave(&pool->lock);
+        
+        while(pool->count){
+            struct Page *page = pool->pages[--pool->count];
+            raw_spin_lock(&page->ZoneStruct->lock);
+            __free_pages(page, 0);
+            raw_spin_unlock(&page->ZoneStruct->lock);
+        }
+
+        spin_unlock_irqrestore(&pool->lock, flags);
+    }
+}
+
+unsigned long normal_page_supply(void){
+    struct Zone *zone = &MMS.ZonesGroup[ZoneNormalIndex];
+    /* The reserve is measured in the buddy lists. Per-CPU pools retain
+     * up to local_limit additional pages each, available before the slow path. */
+    return __atomic_load_n(&zone->PageFreeCount, __ATOMIC_RELAXED);
+}
+
+static struct Page *alloc_buddy_pages(int zone_selector, unsigned int number, unsigned long PageAttr){
     unsigned long attr = PageAttr;
-    if(zone_selector != ZONE_UNMAPED_INDEX) attr |= PATTR(PG_PTABLE_MAPPED);
+    if(zone_selector != ZONE_UNMAPED_INDEX) 
+        attr |= PATTR(PG_PTABLE_MAPPED);
 
     unsigned int order = get_order(number);
 
-    if(!number || order >= MAX_ORDER) return NULL;
+    if(!number || order >= MAX_ORDER) 
+        return NULL;
 
     for(int i = 0; i < MMS.ZonesCount; i++){
         struct Zone * zone = MMS.ZonesGroup + i;
@@ -429,41 +410,77 @@ struct Page *alloc_pages(int zone_selector, unsigned int number, unsigned long P
             continue;
         }
 
-        unsigned long irq = spin_lock_irqsave(&buddy_lock);
-        struct Page * page = __alloc_pages(zone, order, attr);
-        spin_unlock_irqrestore(&buddy_lock, irq);
+        unsigned long irq = spin_lock_irqsave(&zone->lock);
+        
+        struct Page *page = get_page_from_freelist(zone, order, attr);
+        
+        spin_unlock_irqrestore(&zone->lock, irq);
 
-        if(page) return page;
+        if(page) 
+            return page;
     }
 
     return NULL;
 }
 
+static struct Page *alloc_pages(int zone, unsigned int count, unsigned long flags){
+    struct Page *page = alloc_buddy_pages(zone, count, flags);
+    if(!page && zone == ZONE_NORMAL_INDEX){
+        drain_local_pages();
+        page = alloc_buddy_pages(zone, count, flags);
+    }
+    return page;
+}
+
 int free_pages(struct Page *page, int number){
     unsigned long order = get_order(number);
 
-    if(!page || number <= 0 || order >= MAX_ORDER) return 0;
+    if(!page || !page->ZoneStruct || number <= 0 || order >= MAX_ORDER) return 0;
 
-    unsigned long irq = spin_lock_irqsave(&buddy_lock);
-    if(!page->ZoneStruct || page->reserved || page->RefCount != 1 ||
+    unsigned long irq = spin_lock_irqsave(&page->ZoneStruct->lock);
+    if(page->reserved || page->RefCount != 1 ||
        page->allocation_order != (int)order){
-        spin_unlock_irqrestore(&buddy_lock, irq);
+        spin_unlock_irqrestore(&page->ZoneStruct->lock, irq);
         return 0;
     }
     __free_pages(page, order);
-    spin_unlock_irqrestore(&buddy_lock, irq);
+    spin_unlock_irqrestore(&page->ZoneStruct->lock, irq);
 
     return 1;
 }
 
 /* AllocPage keeps its historical meaning: number of contiguous 2 MiB blocks. */
 struct Page *AllocPage(int ZoneSelector, int number, unsigned long PageAttr){
-    if(number <= 0 || number > (1 << (MAX_ORDER - 1)) / 512) return NULL;
+    if(number <= 0 || number > (1 << (MAX_ORDER - 1)) / 512) 
+        return NULL;
     return alloc_pages(ZoneSelector, number * 512, PageAttr);
 }
 
 struct Page *AllocPage4K(int ZoneSelector, int number, unsigned long PageAttr){
-    return alloc_pages(ZoneSelector, number, PageAttr);
+    
+    if(ZoneSelector != ZONE_NORMAL_INDEX || number != 1)
+        return alloc_pages(ZoneSelector, number, PageAttr);
+    
+    unsigned long flags = irq_save();
+    struct page_pool *pool = &local_pages[CURRENT->cpu_id];
+    raw_spin_lock(&pool->lock);
+    if(!pool->count){
+        struct Zone *zone = &MMS.ZonesGroup[ZoneNormalIndex];
+        raw_spin_lock(&zone->lock);
+        for(int i = 0; i < page_batch; i++){
+            struct Page *page = get_page_from_freelist(zone, 0, 0);
+            if(!page) break;
+            pool->pages[pool->count++] = page;
+        }
+        raw_spin_unlock(&zone->lock);
+    }
+    struct Page *page = pool->count ? pool->pages[--pool->count] : NULL;
+    raw_spin_unlock(&pool->lock);
+    irq_restore(flags);
+    if(!page) return alloc_pages(ZoneSelector, 1, PageAttr);
+    page->backing = 0;
+    page->Attribute = PageAttr | PATTR(PG_PTABLE_MAPPED);
+    return page;
 }
 
 int FreePage(struct Page *page, int number){
@@ -476,161 +493,59 @@ int FreePage4K(struct Page *page, int number){
 }
 
 
-static unsigned int kfree_locked(void *ptr);
-
-static void *kmalloc_locked(unsigned long size, unsigned long flags){
-    if(size > 0x100000){ ColorPrintfk(RED, BLACK, "Size > 0x100000 No Slap For It\n"); return NULL;}
-
-    for(int i = 0; i < KMALLOC_SLAB_SIZE; i++){
-
-        if(KmallocSlabSet[i].size < size) continue;
-
-        if(KmallocSlabSet[i].TotalFree == 0){
-            struct Page* page = AllocPage(ZONE_NORMAL_INDEX, 1, 0);
-            struct SlabCache* SC = &KmallocSlabSet[i];
-            if(page == NULL){ColorPrintfk(RED, BLACK, "Alloc Page failed in kmalloc\n"); return NULL;}
-
-            unsigned long ksize = KmallocSlabSet[i].size;
-            switch (ksize){
-                case 0x20:
-                case 0x40:
-                case 0x80:
-                case 0x100:
-                case 0x200:{
-                    unsigned long virtual = (unsigned long)PHY_TO_VIRT(page->PhyAddr);
-                    unsigned int StructSize = sizeof(struct Slab) + (PAGE_2M_SIZE / ksize / sizeof(unsigned long));
-                    struct Slab* slab = (struct Slab*)(virtual + PAGE_2M_SIZE - StructSize);
-                    slab->UsingCount    = 0;
-                    slab->FreeCount     = (PAGE_2M_SIZE - StructSize) / ksize;
-                    slab->ColorMap      = (unsigned long *)((unsigned long)slab + sizeof(struct Slab));
-                    slab->ColorCount    = slab->FreeCount;
-                    slab->ColorLength   = BITS_MAP_LENGTH(slab->ColorCount);
-                    memset(slab->ColorMap, 0xff, slab->ColorLength * sizeof(long));
-                    for(unsigned long i = 0; i < slab->ColorCount; i++){
-                        *(slab->ColorMap + (i >> 6)) ^= (1UL << (i % 64)); 
-                    }
-                    ListInit(&slab->list);
-                    slab->page = page;
-                    slab->Vaddress = (void *)virtual;
-                    ListBackAdd(&KmallocSlabSet[i].CachePool->list, &slab->list);
-                    SC->TotalFree       += slab->FreeCount;
-                    
-                    break;
-                }
-                case 0x400:
-                case 0x800:
-                case 0x1000:
-                case 0x2000:
-                case 0x4000:
-                case 0x8000:
-                case 0x10000:
-                case 0x20000:
-                case 0x40000:
-                case 0x80000:
-                case 0x100000:{
-                    struct Slab* slab = (struct Slab*)kmalloc_locked(sizeof(struct Slab), 0);
-                    if(!slab){ FreePage(page, 1); return NULL; }
-                    unsigned long virtual = (unsigned long)PHY_TO_VIRT(page->PhyAddr);
-                    slab->Vaddress = (void *)virtual;
-                    slab->ColorCount = PAGE_2M_SIZE / ksize;
-                    slab->ColorLength = BITS_MAP_LENGTH(slab->ColorCount);
-                    slab->ColorMap = kmalloc_locked(slab->ColorLength * sizeof(unsigned long), 0);
-                    if(!slab->ColorMap){ kfree_locked(slab); FreePage(page, 1); return NULL; }
-                    slab->FreeCount = slab->ColorCount;
-                    memset(slab->ColorMap, 0, slab->ColorLength * sizeof(unsigned long));
-                    ListInit(&slab->list);
-                    slab->page = page;
-                    slab->UsingCount = 0;
-                    slab->Vaddress = (void *)virtual;
-                    ListBackAdd(&KmallocSlabSet[i].CachePool->list, &slab->list);
-                    SC->TotalFree       += slab->FreeCount;
-                    break;
-                }
-                
-                default:
-                    FreePage(page, 1);
-                    ColorPrintfk(RED, BLACK, "In kmalloc illegal ksize\n");
-                    return NULL;
-            }
-        }
-        return AllocSlab(&KmallocSlabSet[i], 0);
-    }
-    ColorPrintfk(RED, BLACK, "Can`t Alloc Memory In kmalloc()\n");
-    return 0;
-}
-static unsigned int kfree_locked(void *ptr){
-    unsigned long PageAddr = PAGE_2M_ALIGN_DOWN((unsigned long)ptr);
-    for(int i = 0; i < KMALLOC_SLAB_SIZE; i++){
-        struct SlabCache* SC = &KmallocSlabSet[i];
-        if(SC->TotalUse == 0) continue;
-
-        struct Slab *slab = SC->CachePool;
-        do{
-            if(slab->UsingCount == 0){
-                slab = ContainerOf(ListNext(&slab->list), struct Slab, list);
-                continue;
-            };
-
-            if((unsigned long)slab->Vaddress == PageAddr){
-                unsigned long displacement = (unsigned long)ptr - PageAddr;
-                unsigned long offset = displacement / SC->size;
-                if(displacement % SC->size || offset >= slab->ColorCount ||
-                   !(slab->ColorMap[offset >> 6] & (1UL << (offset % 64)))) return 0;
-                slab->ColorMap[offset >> 6] &= ~(1UL << (offset % 64));
-                slab->UsingCount--;
-                slab->FreeCount++;
-                SC->TotalFree++;
-                SC->TotalUse--;
-
-                if((slab->UsingCount != 0) || (SC->TotalFree < ((slab->FreeCount) * 3 / 2))) return 1;
-
-                if(slab == SC->CachePool) return 1;
-
-                unsigned long ksize = SC->size;
-
-                switch (ksize){
-                    case 0x20:
-                    case 0x40:
-                    case 0x80:
-                    case 0x100:
-                    case 0x200:{
-                        SC->TotalUse -= slab->UsingCount;
-                        SC->TotalFree -= slab->FreeCount;
-                        ListDelete(&slab->list);
-                        FreePage(slab->page, 1);
-                        break;
-                    }
-                    default:{
-                        SC->TotalFree -= slab->FreeCount;
-                        ListDelete(&slab->list);
-                        FreePage(slab->page, 1);
-                        kfree_locked(slab->ColorMap);
-                        kfree_locked(slab);
-                        break;
-                    }
-                }
-                return 1;
-            }
-            slab = ContainerOf(ListNext(&slab->list), struct Slab, list);
-        }while(SC->CachePool != slab);
-    }
-    ColorPrintfk(RED, BLACK, "Can`t Free Memory In kfree\n");
-    return 0;
+/* Keep the descriptor and bitmap at the end of each expansion slab.
+ * Growing a size class never recursively allocates from a second class. */
+static int grow_class(struct SlabCache *cache){
+    struct Page *page = AllocPage(ZONE_NORMAL_INDEX, 1, PATTR(PG_KERNEL));
+    if(!page) return 0;
+    char *base = (char *)PHY_TO_VIRT(page->PhyAddr);
+    struct Slab *slab = (struct Slab *)(base + PAGE_2M_SIZE - sizeof(*slab));
+    unsigned long words = bitmap_word_count(PAGE_2M_SIZE / cache->size);
+    unsigned long *bitmap = (unsigned long *)slab - words;
+    *slab = (struct Slab){.owner = cache, .page = page, .Vaddress = base,
+                          .ColorMap = bitmap, .ColorLength = words};
+    slab->FreeCount = slab->ColorCount = ((char *)bitmap - base) / cache->size;
+    memset(bitmap, 0, words * sizeof(*bitmap));
+    page->slab = slab;
+    ListBackAdd(&cache->CachePool->list, &slab->list);
+    cache->TotalFree += slab->FreeCount;
+    return 1;
 }
 
 void *kmalloc(unsigned long size, unsigned long flags){
-    unsigned long irq = spin_lock_irqsave(&slab_lock);
-    void *ptr = kmalloc_locked(size, flags);
-    spin_unlock_irqrestore(&slab_lock, irq);
-    return ptr;
+    (void)flags;
+    for(int i = 0; i < KMALLOC_SLAB_SIZE; i++){
+        struct SlabCache *cache = &KmallocSlabSet[i];
+        if(cache->size < size) continue;
+        unsigned long irq = spin_lock_irqsave(&cache->lock);
+        void *ptr = NULL;
+        if(cache->TotalFree || grow_class(cache)) ptr = take_slab_slot(cache);
+        spin_unlock_irqrestore(&cache->lock, irq);
+        return ptr;
+    }
+    return NULL;
 }
 
 unsigned int kfree(void *ptr){
-    if(!ptr) return 0;
-    unsigned long irq = spin_lock_irqsave(&slab_lock);
-    unsigned int freed = kfree_locked(ptr);
-    spin_unlock_irqrestore(&slab_lock, irq);
-    return freed;
+    if(!ptr || (unsigned long)ptr < PAGE_OFFSET) return 0;
+    unsigned long head = PAGE_4K_INDEX(PAGE_2M_ALIGN_DOWN(VIRT_TO_PHY(ptr)));
+    if(head >= MMS.PagesCount) return 0;
+    struct Slab *slab = MMS.PagesGroup[head].slab;
+    if(!slab) return 0;
+    struct SlabCache *cache = slab->owner;
+    unsigned long flags = spin_lock_irqsave(&cache->lock);
+    long index = slab_slot(cache, slab, ptr);
+    if(index >= 0){
+        release_slab_slot(cache, slab, index);
+        if(slab != cache->CachePool && !slab->UsingCount){
+            cache->TotalFree -= slab->FreeCount;
+            ListDelete(&slab->list);
+            slab->page->slab = NULL;
+            FreePage(slab->page, 1);
+        }
+    }
+    spin_unlock_irqrestore(&cache->lock, flags);
+    return index >= 0;
 }
 
 static unsigned long *table_from_entry(unsigned long entry){
@@ -640,20 +555,29 @@ static unsigned long *table_from_entry(unsigned long entry){
 /* The allocator owns one reference initially. VM references may also be
  * held by a page-table entry or a resident backing object. */
 void page_get(struct Page *page){
-    unsigned long irq = spin_lock_irqsave(&buddy_lock);
-    page->RefCount++;
-    page->ZoneStruct->TotalPagesLink++;
-    spin_unlock_irqrestore(&buddy_lock, irq);
+    __atomic_fetch_add(&page->ZoneStruct->TotalPagesLink, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&page->RefCount, 1, __ATOMIC_RELAXED);
 }
 
 void page_put(struct Page *page){
-    unsigned long irq = spin_lock_irqsave(&buddy_lock);
-    if(page->RefCount == 1) __free_pages(page, 0);
-    else{
-        page->RefCount--;
-        page->ZoneStruct->TotalPagesLink--;
+    if(__atomic_fetch_sub(&page->RefCount, 1, __ATOMIC_ACQ_REL) != 1){
+        __atomic_fetch_sub(&page->ZoneStruct->TotalPagesLink, 1, __ATOMIC_RELAXED);
+        return;
     }
-    spin_unlock_irqrestore(&buddy_lock, irq);
+    /* Transfer the final allocation reference to the local free pool. */
+    page->RefCount = 1;
+    unsigned long irq = irq_save();
+    struct page_pool *pool = &local_pages[CURRENT->cpu_id];
+    raw_spin_lock(&pool->lock);
+    if(pool->count < local_limit && page->ZoneStruct == &MMS.ZonesGroup[ZoneNormalIndex]){
+        pool->pages[pool->count++] = page;
+    }else{
+        raw_spin_lock(&page->ZoneStruct->lock);
+        __free_pages(page, 0);
+        raw_spin_unlock(&page->ZoneStruct->lock);
+    }
+    raw_spin_unlock(&pool->lock);
+    irq_restore(irq);
 }
 
 void init_buddy_system(){
@@ -817,6 +741,7 @@ void InitMemory(){
         z -> PagesCount    = z -> PageFreeCount;
         z -> PageUsingCount= 0;
         z -> TotalPagesLink= 0;
+        spin_lock_init(&z->lock);
 
         z -> ZoneEndAddr   = EndAddr;
         z -> ZoneStartAddr = StartAddr;
@@ -829,7 +754,9 @@ void InitMemory(){
             MMS.BitsMap[BITS_MAP_4KB_INDEX(CurrentAddr)] ^= BITS_MAP_4KB_BIT_PATTERN(CurrentAddr);
 
             // Init PagesGroup
-            p -> age           = 0;
+            p->slab = NULL;
+            p->backing = 0;
+            p->free_order = -1;
             p -> Attribute     = 0;
             p -> PhyAddr       = CurrentAddr;
             p -> RefCount      = 0;
@@ -933,24 +860,6 @@ void InitPageTable(){
     }
 
     FlushTLB();
-}
-
-void InitPage(struct Page *p, unsigned long flag){
-    p -> Attribute |= flag;
-
-    if(!p->RefCount || (p->Attribute & PATTR(PG_SHARED))){
-        p -> RefCount++;
-        p -> ZoneStruct->TotalPagesLink++;
-    }
-}
-
-void CleanPage(struct Page *p){
-    p->RefCount--;
-    p->ZoneStruct->TotalPagesLink--;
-
-    if(!p->RefCount){
-        p->Attribute &= PATTR(PG_PTABLE_MAPPED);
-    }
 }
 
 unsigned long GetPageAttr(struct Page* p){

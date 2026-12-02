@@ -6,6 +6,9 @@
 #include "hpet.h"
 #include "mmap.h"
 #include "printk.h"
+#ifdef TALIOS_EXPERIMENT
+#include "exp_tlb.h"
+#endif
 
 #define IPI_TICK  0xc8
 #define IPI_WAKE  0xc9
@@ -22,17 +25,26 @@ unsigned long smp_stack_tops[NR_CPUS];
 static unsigned long online = 1;
 static unsigned long active_root[NR_CPUS];
 
-/* Page-table edits are serialized by the VM mutex. Acknowledgements are
- * sent before an old frame or a page-table page may be reused. */
-static unsigned long flush_root, flush_addr, flush_pending;
+/* A sender owns its mailbox with local interrupts disabled. While waiting
+ * it also services incoming requests, including simultaneous cross-flushes. */
+struct tlb_request { unsigned long root, addr, pending; } __attribute__((aligned(64)));
+static struct tlb_request tlb_requests[NR_CPUS];
 
 static void send_mask(unsigned int vector, unsigned long mask){
     while(mask){
         int cpu = __builtin_ctzl(mask);
         wrmsr(0x830, ((unsigned long)smp_apic_ids[cpu] << 32) | vector);
+#ifdef TALIOS_EXPERIMENT
+        if(vector == IPI_TLB){
+            struct tlb_request *r = &tlb_requests[smp_cpu_id()];
+            if(exp_tlb_tracking(r->root, r->addr)) exp_tlb_sent(cpu);
+        }
+#endif
         mask &= mask - 1;
     }
 }
+
+// exclude some masked cpu so kicked up!
 void smp_kick(unsigned long mask){
     send_mask(IPI_WAKE, mask & __atomic_load_n(&online, __ATOMIC_ACQUIRE) & ~(1UL << smp_cpu_id()));
 }
@@ -47,23 +59,34 @@ static void wake_ipi(struct PtRegs *regs, unsigned long nr, unsigned long arg){
     (void)regs; (void)nr; (void)arg;
     CURRENT->flags |= NEED_SCHEDULE;
 }
+static void drain_tlb(void){
+    unsigned long bit = 1UL << smp_cpu_id();
+    for(unsigned int i = 0; i < smp_cpu_count; i++){
+        struct tlb_request *r = &tlb_requests[i];
+        if(!(__atomic_load_n(&r->pending, __ATOMIC_ACQUIRE) & bit)) continue;
+        int active = GetCr3() == r->root;
+        if(active) __asm__ volatile("invlpg (%0)" :: "r"(r->addr) : "memory");
+#ifdef TALIOS_EXPERIMENT
+        if(exp_tlb_tracking(r->root, r->addr)) exp_tlb_ack(smp_cpu_id(), active);
+#endif
+        __atomic_fetch_and(&r->pending, ~bit, __ATOMIC_RELEASE);
+#ifdef TALIOS_SCHED_CHECK
+        static int reported;
+        if(active && !__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
+            ColorPrintfk(BLUE, BLACK, "SCHED remote TLB invalidation\n");
+#endif
+    }
+}
+
 static void tlb_ipi(struct PtRegs *regs, unsigned long nr, unsigned long arg){
     (void)regs; (void)nr; (void)arg;
-    unsigned long bit = 1UL << smp_cpu_id();
-    if(!(__atomic_load_n(&flush_pending, __ATOMIC_ACQUIRE) & bit)) return;
-    int active = GetCr3() == flush_root;
-    if(active) __asm__ volatile("invlpg (%0)" :: "r"(flush_addr) : "memory");
-    __atomic_fetch_and(&flush_pending, ~bit, __ATOMIC_RELEASE);
-#ifdef TALIOS_SCHED_CHECK
-    static int reported;
-    if(active && !__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
-        ColorPrintfk(BLUE, BLACK, "SCHED remote TLB invalidation\n");
-#endif
+    drain_tlb();
 }
 
 void vm_switch_root(int cpu, unsigned long pgd){
     /* Interrupts are disabled across publication and the flushing CR3 load. */
     __atomic_store_n(&active_root[cpu], pgd, __ATOMIC_SEQ_CST);
+    
     SetCr3(pgd);
 }
 
@@ -80,11 +103,22 @@ void smp_invalidate(unsigned long pgd, unsigned long address){
             others &= others - 1;
         }
         if(targets){
-            flush_root = pgd;
-            flush_addr = address;
-            __atomic_store_n(&flush_pending, targets, __ATOMIC_RELEASE);
+            struct tlb_request *req = &tlb_requests[smp_cpu_id()];
+            req->root = pgd;
+            req->addr = address;
+            __atomic_store_n(&req->pending, targets, __ATOMIC_RELEASE);
+#ifdef TALIOS_EXPERIMENT
+            int measured = exp_tlb_tracking(pgd, address);
+            unsigned long begin = measured ? exp_hpet_now() : 0;
+#endif
             send_mask(IPI_TLB, targets);
-            while(__atomic_load_n(&flush_pending, __ATOMIC_ACQUIRE)) __asm__ volatile("pause");
+            while(__atomic_load_n(&req->pending, __ATOMIC_ACQUIRE)){
+                drain_tlb();
+                __asm__ volatile("pause");
+            }
+#ifdef TALIOS_EXPERIMENT
+            if(measured) exp_tlb_add_latency(exp_hpet_now() - begin);
+#endif
         }
     }
     irq_restore(irq);

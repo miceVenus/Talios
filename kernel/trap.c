@@ -1,4 +1,7 @@
 #include "trap.h"
+#ifdef TALIOS_EXPERIMENT
+#include "exp_tlb.h"
+#endif
 #include "lib.h"
 #include "printk.h"
 #include "gate.h"
@@ -71,6 +74,9 @@ void DoInvalidTss(unsigned long rsp, unsigned long ErroCode){
 void DoPageFault(unsigned long rsp, unsigned long ErroCode){
     unsigned long cr2 = 0;
     __asm__ volatile("movq %%cr2,   %0":"=r"(cr2)::"memory");
+#ifdef TALIOS_EXPERIMENT
+    exp_tlb_fault(cr2, ErroCode);
+#endif
 
     unsigned long *rip = (unsigned long *)(rsp + 0x98);
 

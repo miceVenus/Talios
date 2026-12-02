@@ -1,6 +1,4 @@
 #include "semaphore.h"
-#include "task.h"
-#include "schedule.h"
 
 void semaphore_init(semaphore_t *sem, unsigned long count){
     spin_lock_init(&sem->lock);
@@ -9,29 +7,17 @@ void semaphore_init(semaphore_t *sem, unsigned long count){
 }
 
 void semaphore_acquire(semaphore_t *sem){
-    unsigned long irq = irq_save();
-    spin_lock(&sem->lock);
-    if(sem->count){
-        sem->count--;
-        spin_unlock(&sem->lock);
-    }else{
-        wait_queue_t waiter;
-        wait_queue_init(&waiter, CURRENT);
-        ListForeAdd(&waiter.wait_list, &sem->waiters.wait_list);
-        sched_prepare_sleep();
-        spin_unlock(&sem->lock);
-        schedule();
-    }
-    irq_restore(irq);
+    unsigned long irq = spin_lock_irqsave(&sem->lock);
+    if(sem->count) sem->count--;
+    else sleep_on(&sem->waiters, &sem->lock);  /* release hands the permit directly to this waiter */
+    spin_unlock_irqrestore(&sem->lock, irq);
 }
 
 void semaphore_release(semaphore_t *sem){
-    unsigned long irq = irq_save();
-    spin_lock(&sem->lock);
+    unsigned long irq = spin_lock_irqsave(&sem->lock);
     if(ListIsEmpty(&sem->waiters.wait_list))
         sem->count++;
     else
         wake_up(&sem->waiters);
-    spin_unlock(&sem->lock);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&sem->lock, irq);
 }

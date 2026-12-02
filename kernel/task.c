@@ -18,10 +18,7 @@
 
 
 
-void    ListInit(struct List *list);
 struct  TaskStruct * GetCurrent();
-struct  List* ListNext(struct List *list);
-void    ListForeAdd(struct List *new, struct List *list);
 
 struct LocalMemManager InitLmm = {0};
 /* FXSAVE64 layout: default x87 control word, empty tag word, default MXCSR. */
@@ -287,9 +284,7 @@ unsigned long do_fork(struct PtRegs *regs, unsigned long flags, unsigned long st
     ListInit(&child->list);
     if(flags & CLONE_VM){
         if(child->lmm != &InitLmm){
-            vm_lock();
-            child->lmm->users++;
-            vm_unlock();
+            __atomic_fetch_add(&child->lmm->users, 1, __ATOMIC_RELAXED);
         }
         child->flags |= PF_VFORK;
     }else{

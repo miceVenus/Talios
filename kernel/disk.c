@@ -78,11 +78,6 @@ enum SECONDARY_CHANNEL_CTRL{
 #define DISK_STATUS_REQ     (1 << 3)
 #define DISK_STATUS_ERROR   (1 << 0)
 
-void ListInit(struct List * list);
-void ListBackAdd(struct List *list, struct List *new);
-int ListDelete(struct List *list);
-void ListForeAdd(struct List *new, struct List *list);
-
 void read_handler(unsigned long nr, unsigned long arg);
 void write_handler(unsigned long nr, unsigned long arg);
 void other_handler();
@@ -99,43 +94,36 @@ block_device_operation ide_device_operation = {
 
 request_queue disk_request_queue;
 
-static unsigned int disk_flags = 0;
 
 static HwInterruptT disk_irq_controller;
 static SpinLock_T request_lock;
 
-block_buffer_node * make_request(long cmd, unsigned long blocks, long count, unsigned char *buffer){
-   block_buffer_node * node =  (block_buffer_node*)kmalloc(sizeof(block_buffer_node), 0);
-   if(!node) return NULL;
+static void make_request(block_buffer_node *node, long cmd, unsigned long blocks,
+                         long count, unsigned char *buffer){
    node->success = 1;
+   node->cmd = cmd;
    wait_queue_init(&node->wait_queue, NULL);
    node->wait_queue.tsk = CURRENT;
    
    switch (cmd){
         case ATA_READ_CMD:
-            node->cmd = ATA_READ_CMD;
             node->end_handler = read_handler;
             break;
 
         case ATA_WRITE_CMD:
-            node->cmd = ATA_WRITE_CMD;
             node->end_handler = write_handler;
             break;
 
         case ATA_GET_DISK_ID_CMD:
-            node->cmd = ATA_GET_DISK_ID_CMD;
             node->end_handler = get_disk_id_handler;
             break;
         default:
-            node->cmd = cmd;
             node->end_handler = other_handler;
             break;
    }
    node->buffer = buffer;
    node->count  = count;
    node->lba    = blocks;
-
-   return node;
 }
 
 static void cmd_out(void){
@@ -192,8 +180,12 @@ static void cmd_out(void){
             
             OUT8b(SECONDARY_CHANNEL_CMD_STATUS_CMD, node->cmd);
 
-            while(!(IN8b(SECONDARY_CHANNEL_CMD_STATUS_CMD) & DISK_STATUS_REQ))
-                nop();
+            for(;;){
+                unsigned char status = IN8b(SECONDARY_CHANNEL_CTRL_STATUS_CTRL);
+                if(status & DISK_STATUS_BUSY) continue;
+                if(status & DISK_STATUS_ERROR) return; /* completion IRQ reports the error */
+                if(status & DISK_STATUS_REQ) break;
+            }
 
             port_outsw(node->buffer, SECONDARY_CHANNEL_CMD_DATA, 256);
 
@@ -231,16 +223,13 @@ void submit(block_buffer_node * node){
 }
 
 static int submit_and_wait(block_buffer_node *node){
-    if(!node) return 0;
     unsigned long irq = spin_lock_irqsave(&request_lock);
     sched_prepare_sleep();
     submit(node);
     raw_spin_unlock(&request_lock);
     schedule();
     irq_restore(irq);
-    int success = node->success;
-    kfree(node);
-    return success;
+    return node->success;
 }
 
 long ide_close(){
@@ -255,16 +244,19 @@ long ide_ioctl(long cmd, long arg){
     if(cmd != ATA_GET_DISK_ID_CMD) return 0;
     disk_device_info info;
     unsigned char *dst = arg ? (unsigned char *)arg : (unsigned char *)&info;
-    return submit_and_wait(make_request(cmd, 0, 0, dst));
+    block_buffer_node request;
+    make_request(&request, cmd, 0, 0, dst);
+    return submit_and_wait(&request);
 }
 
 long ide_transfer(long cmd, unsigned long blocks, long count, unsigned char *buffer){
-    block_buffer_node *node = NULL;
-
-    if(cmd != ATA_READ_CMD && cmd != ATA_WRITE_CMD) return 0;
-
-    node = make_request(cmd, blocks, count, buffer);
-    return submit_and_wait(node);
+    if((cmd != ATA_READ_CMD && cmd != ATA_WRITE_CMD) || count < 1 || count > 65535)
+        return 0;
+    /* Completion owns this buffer only until it wakes the submitting task.
+     * Paging I/O must also work when the kernel allocator is short of RAM. */
+    block_buffer_node request;
+    make_request(&request, cmd, blocks, count, buffer);
+    return submit_and_wait(&request);
 }
 
 void end_request(struct block_buffer_node *node){
@@ -272,7 +264,6 @@ void end_request(struct block_buffer_node *node){
 
     disk_request_queue.in_using = NULL;
 
-    disk_flags = 0;
     if(disk_request_queue.block_request_count != 0)
         cmd_out();
 
@@ -337,7 +328,6 @@ void disk_init(){
     wait_queue_init(&disk_request_queue.queue_list, NULL);
 
     disk_request_queue.in_using = NULL;
-    disk_flags = 0;
 
     entry.vector        = 0x2f;
     entry.DelivMode     = DELIV_M_FIXED;

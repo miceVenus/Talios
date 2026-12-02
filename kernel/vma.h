@@ -31,6 +31,9 @@ typedef struct vm_area_struct{
     unsigned long file_offset;
 
     struct vm_object *object;
+#ifdef TALIOS_EXPERIMENT
+    unsigned long cow_allocations;
+#endif
 
 }vm_area_struct;
 

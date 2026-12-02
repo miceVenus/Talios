@@ -2,6 +2,7 @@
 #define MEMORY_H
 
 #include "lib.h"
+#include "spin_lock.h"
 
 #define MAX_ORDER       11
 #define MAX_GMD_LEN     32
@@ -99,6 +100,8 @@ enum PageTableEntryAttribute{
     PEA_WRITE_THROUGH       = (1UL << 3),
     PEA_CACHE_DISABLE       = (1UL << 4),
     PEA_PAGE_SIZE           = (1UL << 7),
+    PEA_ACCESSED            = (1UL << 5),
+    PEA_SWAPPED             = (1UL << 10),
     PEA_COW                 = (1UL << 9),
     PEA_NO_EXEC             = (1UL << 63),
 
@@ -174,6 +177,9 @@ struct LocalMemManager{
 
     struct List vma_list;
     unsigned long mmap_base;
+    unsigned int vm_shard;
+    struct List reclaim_link;
+    unsigned long clock_addr;
 };
 
 
@@ -187,6 +193,7 @@ struct Zone{
     unsigned long   Attribute;
 
     struct GlobalMemManager * GMM;
+    SpinLock_T lock;
     struct free_area free_area[MAX_ORDER];
 
     unsigned long   PageUsingCount;
@@ -200,15 +207,17 @@ struct Page{
     unsigned long   PhyAddr;
     unsigned long   Attribute;
     unsigned long   RefCount;
-    unsigned long   age;
+    struct Slab *slab;
 
-    signed char allocation_order;
+    signed char allocation_order, free_order;
+    unsigned char backing;
     unsigned char   reserved;   
 
     struct List     buddy_list;
 };
 
 struct Slab{
+    struct SlabCache *owner;
     struct List list;
     struct Page *page;
     void *Vaddress;
@@ -229,34 +238,13 @@ struct SlabCache{
     void * (*Destructor)(void* Vaddress, unsigned long arg);
     struct Slab *CachePool;
     struct Slab *CacheDmaPool;
+    SpinLock_T lock;
 };
-
-
-// typedef struct vm_area_struct{
-//     struct List list;
-
-//     struct LocalMemManager *vm_mm;
-
-//     // virtual memory area [start, end)
-//     unsigned long start;
-//     unsigned long end;
-
-//     unsigned long prot;
-
-//     unsigned long flags;
-
-//     unsigned long file_offset;
-
-//     file *file;
-
-// }vm_area_struct;
 
 
 void InitMemory();
 void* kmalloc(unsigned long size, unsigned long flags);
 unsigned int kfree(void *ptr);
-void InitPage(struct Page *p, unsigned long flag);
-void CleanPage(struct Page *p);
 unsigned long SlabCacheInit();
 unsigned long GetPageAttr(struct Page* p);
 unsigned long SetPageAttr(struct Page* p, unsigned long flags);
@@ -264,6 +252,7 @@ int FreePage(struct Page* page, int number);
 int FreePage4K(struct Page* page, int number);
 struct Page *AllocPage(int ZoneSelector, int number, unsigned long PageAttr);
 struct Page *AllocPage4K(int ZoneSelector, int number, unsigned long PageAttr);
+void *AllocSlab(struct SlabCache *cache, unsigned long arg);
 int FreeSlab(struct SlabCache *SC, void *Vaddress, unsigned long arg);
 int DeleteSlabCache(struct SlabCache *SC);
 struct SlabCache* CreateSlabCache(  unsigned long SlabSize, void *(*Constructor)(void *Vaddr, unsigned long arg), 
@@ -271,6 +260,7 @@ struct SlabCache* CreateSlabCache(  unsigned long SlabSize, void *(*Constructor)
 struct Slab* CreatSlab(unsigned long size, int ZoneSelector);
 void InitPageTable();
 int MapPage4K(unsigned long pgd, unsigned long vaddr, struct Page *page, unsigned long flags);
+unsigned long normal_page_supply(void);
 void page_get(struct Page *page);
 void page_put(struct Page *page);
 

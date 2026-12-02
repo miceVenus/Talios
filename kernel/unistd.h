@@ -21,5 +21,11 @@
 #define __NR_msync      18
 #define __NR_exit       19
 
+#ifdef TALIOS_EXPERIMENT
+#define __NR_exp_memory 20
+#define __NR_exp_sched  21
+#define __NR_exp_tlb    22
+#endif
+
 
 #endif

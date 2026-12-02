@@ -77,7 +77,8 @@ def populate(path, fat_bits, files, size, boot_sector=None):
         return locations, cluster_size
 
 
-def boot(work, binaries, init, marker, cpus, bochs):
+def boot(work, binaries, init, marker, cpus, bochs, *, ram_mib=128, cpu_fixture=False,
+         timeout=120, console_log=None, swap_mib=64):
     work.mkdir()
     populate(work / "boot.img", 12,
              [(b"LOADER  BIN", (binaries / "loader.bin").read_bytes()),
@@ -87,14 +88,21 @@ def boot(work, binaries, init, marker, cpus, bochs):
     disk = work / "disk.img"
     files = [(b"INIT    BIN", (binaries / init).read_bytes()), (b"KEYBOARDDEV", b""),
              (b"VMCHECK DAT", fixture), (b"VMTRUNC DAT", b"Test")]
-    if init == "schedcheck.bin":
+    if cpu_fixture or init == "schedcheck.bin":
         files.append((b"CPUS    DAT", bytes([cpus])))
+    if init == "pagercheck.bin":
+        files.append((b"PAGER   CFG", bytes([swap_mib])))
     locations, cluster_size = populate(disk, 32, files, 128 * 1024 * 1024)
+    if init == "pagercheck.bin":
+        from swap_image import add_swap
+        with disk.open("r+b") as image:
+            add_swap(image, swap_mib)
     config = (ROOT / "bochsrc.floppy").read_text()
     for old, new in [
         ("display_library: x", "display_library: nogui"),
         ("bin/boot.img", "boot.img"), ("bin/fat32disk.img", "disk.img"),
-        ("host=2048, guest=2048", "host=128, guest=128"), ("megs: 2048", "megs: 128"),
+        ("host=2048, guest=2048", f"host={ram_mib}, guest={ram_mib}"),
+        ("megs: 2048", f"megs: {ram_mib}"),
         ("port_e9_hack: enabled=0", "port_e9_hack: enabled=1"),
         ("speaker: enabled=1", "speaker: enabled=0"), ("\nlog: -\n", "\nlog: bochs.log\n"),
         ("panic: action=ask", "panic: action=fatal")]:
@@ -109,7 +117,7 @@ def boot(work, binaries, init, marker, cpus, bochs):
     try:
         with selectors.DefaultSelector() as reader:
             reader.register(guest.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if not reader.select(1):
                     if guest.poll() is not None:
@@ -119,7 +127,7 @@ def boot(work, binaries, init, marker, cpus, bochs):
                 if not data:
                     break
                 output.extend(data)
-                if b"do_pageFault(14)" in output or re.search(rb"(?:VM|SCHED) FAIL[^\n]*\n", output):
+                if b"do_pageFault(14)" in output or re.search(rb"(?:VM|SCHED|PAGER|EXP_[ABC]) FAIL[^\n]*\n", output):
                     break
                 if marker in output:
                     break
@@ -130,11 +138,27 @@ def boot(work, binaries, init, marker, cpus, bochs):
         except subprocess.TimeoutExpired:
             guest.kill()
             guest.wait()
+        if console_log:
+            console_log.write_bytes(output)
     online = f"SMP online {cpus}/{cpus} CPUs".encode()
-    if marker not in output or online not in output or re.search(rb"(?:VM|SCHED) FAIL", output):
+    if marker not in output or online not in output or re.search(rb"(?:VM|SCHED|PAGER|EXP_[ABC]) FAIL", output):
         log = work / "bochs.log"
         detail = log.read_bytes()[-1000:] if log.exists() else b""
         raise RuntimeError(f"{init}, {cpus} CPUs\n" + (output[-4000:] + detail).decode(errors="replace"))
+    if init == "pagercheck.bin" and swap_mib != 1:
+        for event in ("buffer LRU", "file eviction", "shared swapout", "private swapout",
+                      "private swapin", "fork swap slot", "slot exhaustion",
+                      "private write rollback", "shared write rollback"):
+            if ("PAGER " + event + "\n").encode() not in output:
+                raise RuntimeError("missing observation: " + event + "\n" + output[-1300:].decode(errors="replace"))
+        with disk.open("rb") as image:
+            clusters = locations[b"VMCHECK DAT"]
+            image.seek(clusters[0])
+            if image.read(1) != b"H":
+                raise RuntimeError("evicted shared mapping differs on disk")
+            image.seek(clusters[(PAGE - 1) // cluster_size] + (PAGE - 1) % cluster_size)
+            if image.read(1) != b"Z":
+                raise RuntimeError("dirty data from the failed msync was lost")
     if init == "vmcheck.bin":
         with disk.open("rb") as image:
             image.seek(locations[b"VMCHECK DAT"][PAGE // cluster_size])
@@ -156,11 +180,14 @@ def boot(work, binaries, init, marker, cpus, bochs):
             if line.startswith(b"SCHED ") and line != b"SCHED PASS":
                 print(f"[{cpus} CPUs] {line.decode()}", flush=True)
     print(f"[{cpus} CPUs] {marker.decode().strip()}", flush=True)
+    return output.decode(errors="replace")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sched", action="store_true", help="also run scheduler and idle-wakeup checks")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--pager", action="store_true", help="test low-memory reclaim and disk swap")
+    suite.add_argument("--sched", action="store_true", help="also run scheduler and idle-wakeup checks")
     parser.add_argument("--cpus", type=int, nargs="+", default=[1], choices=range(1, 17))
     parser.add_argument("--bochs", default="bochs")
     args = parser.parse_args()
@@ -169,14 +196,24 @@ if __name__ == "__main__":
         work = Path(temp)
         binaries = work / "bin"
         flags = "EXTRA_CFLAGS=-DTALIOS_DEBUG_E9"
+        targets = ["all", "pagercheck" if args.pager else "vmcheck"]
+        if args.pager:
+            flags += " -DTALIOS_PAGER_CHECK"
         if args.sched:
             flags += " -DTALIOS_SCHED_CHECK"
+            targets.append("schedcheck")
         build = subprocess.run(["make", "-s", "-j4", f"OBJDIR={work / 'obj'}", f"BINDIR={binaries}",
-                                flags, "all", "vmcheck"] + (["schedcheck"] if args.sched else []), cwd=ROOT,
+                                flags, *targets], cwd=ROOT,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if build.returncode:
             raise RuntimeError(build.stdout.decode(errors="replace"))
         for n in dict.fromkeys(args.cpus):
+            if args.pager:
+                boot(work / f"pager-{n}", binaries, "pagercheck.bin", b"PAGER PASS\n",
+                     n, bochs, ram_mib=64, timeout=240)
+                boot(work / f"limit-{n}", binaries, "pagercheck.bin", b"PAGER LIMIT PASS\n",
+                     n, bochs, ram_mib=64, swap_mib=1, timeout=120)
+                continue
             boot(work / f"shell-{n}", binaries, "init.bin", b"[SHELL]#:", n, bochs)
             boot(work / f"vm-{n}", binaries, "vmcheck.bin", b"VM PASS\n", n, bochs)
             if args.sched:

@@ -130,16 +130,12 @@ void lower_case(char *str){
 
 /* Return the number of bytes not copied, as expected by uaccess callers. */
 long copy_from_user(const void *from, void *to, unsigned long size){
-    vm_lock();
-    int rc = vm_copy_user_locked((void *)from, to, size, 0);
-    vm_unlock();
+    int rc = vm_copy_user((void *)from, to, size, 0);
     return rc ? (long)size : 0;
 }
 
 long copy_to_user(void *from, void *to, unsigned long size){
-    vm_lock();
-    int rc = vm_copy_user_locked(to, from, size, 1);
-    vm_unlock();
+    int rc = vm_copy_user(to, from, size, 1);
     return rc ? (long)size : 0;
 }
 
@@ -147,19 +143,4 @@ long strncpy_from_user(const char *src, char *dst, unsigned long size){
     long rc = copy_from_user(src, dst, size);
     if(!rc) dst[size] = 0;
     return rc;
-}
-
-long strnlen_user(const char *src, unsigned long size){
-    unsigned long total = 0;
-    vm_lock();
-    while(total < size){
-        const char *p = src + total;
-        unsigned long part = min(size - total, PAGE_4K_SIZE - ((unsigned long)p & (PAGE_4K_SIZE - 1)));
-        if(vm_copy_user_locked((void *)p, NULL, part, 0)){ vm_unlock(); return -1; }
-        for(unsigned long n = 0; n < part; n++, total++){
-            if(!p[n]){ vm_unlock(); return total; }
-        }
-    }
-    vm_unlock();
-    return total;
 }
