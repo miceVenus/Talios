@@ -1,8 +1,8 @@
-#include "../user/mman.h"
-#include "../user/unistd.h"
-#include "../user/stdio.h"
-#include "../user/stdlib.h"
-#include "../user/fcntl.h"
+#include "mman.h"
+#include "unistd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "fcntl.h"
 
 /* A standalone flat init image for a disposable disk with VMCHECK.DAT.
  * Its three pages contain bytes 1, 2 and 3, the last page is 37 bytes. */

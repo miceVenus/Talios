@@ -1,7 +1,6 @@
 #include "fat32.h"
 #include "disk.h"
 #include "buffer_cache.h"
-#include "swap.h"
 #include "lib.h"
 #include "printk.h"
 #include "memory.h"
@@ -537,5 +536,5 @@ void DISK1_FAT32_FS_INIT(void){
     register_filesystem(&FAT32_filesystem);
     mount_fs(FAT32_filesystem.name, &volume, buf);
     if(boot->BPB_BytesPerSec == 512 && boot->BPB_TotSec32)
-        swap_probe(boot->BPB_TotSec32);
+        swap_init(boot->BPB_TotSec32);
 }

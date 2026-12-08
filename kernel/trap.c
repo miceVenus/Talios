@@ -81,7 +81,7 @@ void DoPageFault(unsigned long rsp, unsigned long ErroCode){
     unsigned long *rip = (unsigned long *)(rsp + 0x98);
 
     if(((struct PtRegs *)rsp)->rflag & (1UL << 9)) sti();
-    if(handle_page_fault(CURRENT->lmm, cr2, ErroCode) == 0)
+    if(vm_handle_page_fault(CURRENT->lmm, cr2, ErroCode) == 0)
         return;
     if((ErroCode & 4) && (((struct PtRegs *)rsp)->cs & 3) == 3){
         ColorPrintfk(RED, BLACK, "user page fault pid %d addr %p code %x\n",

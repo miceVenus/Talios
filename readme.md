@@ -10,7 +10,7 @@ Long Mode，初始化基础内核子系统，挂载 FAT32 磁盘镜像，并通�
 - 目标架构：x86-64 / AMD64，内核运行在 IA-32e Long Mode。
 - 启动方式：传统 BIOS 启动。
 - 主要模拟器：Bochs。Makefile 里保留了 QEMU 注释，但当前因为 INT 13h 软盘读扇区问题转向 Bochs。
-- 默认 Bochs 配置提供一个 CPU。内核从 ACPI MADT 或 Intel MP 表发现其他逻辑 CPU，通过 x2APIC 启动它们，最多使用 16 个。
+- `make run` 默认启动 8 核、2 GiB 内存的 Bochs 虚拟机。内核从 ACPI MADT 或 Intel MP 表发现其他逻辑 CPU，通过 x2APIC 启动它们，最多使用 16 个。
 - 工具链：`gcc-9`、`ld`、`as`、`nasm`、`objcopy`、Bochs 以及 FAT 镜像工具。
 
 目前没有 ARM、RISC-V 或纯 32 位保护模式目标。32 位保护模式只作为启动阶段进入 64 位长模式前的过渡步骤。
@@ -53,11 +53,17 @@ Long Mode，初始化基础内核子系统，挂载 FAT32 磁盘镜像，并通�
 
 用户程序包含 `user/mman.h` 后，可以用 `MAP_PRIVATE` 或 `MAP_SHARED` 建立匿名映射或 FAT32 普通文件映射。文件偏移量以字节计，须按 4 KiB 对齐。关闭 fd 后映射仍然有效。文件末页内超出长度的字节读作零，访问整个落在文件末尾以外的页会终止当前用户任务。`MAP_FIXED` 替换指定范围，`munmap` 支持部分解除，`msync(addr, len, MS_SYNC)` 可以同步写回共享文件页。
 
-普通 4 KiB 物理页从当前 CPU 的空闲页缓存分配，批量补充和归还时才进入对应内存区的伙伴分配器。Slab 按对象大小分别加锁。每个用户地址空间创建时绑定到固定锁分片，任务迁移后沿用原分片。VMA 增删和回收扫描由布局锁协调，涉及多个地址空间时按分片编号加锁。修改映射权限或解除映射时，内核等待相关 CPU 确认 TLB 失效后才复用物理页。
+其他内核模块通过 `memory.h` 使用内存子系统。内核对象用 `kmalloc()/kfree()`，专用对象池用 `slab_cache_*`，需要独占连续页块时用 `alloc_page()/free_page()`。进程使用 `mm_*` 管理地址空间的生命周期，使用 `vm_map()/vm_unmap()` 管理映射。调度器调用 `mm_root()` 取得切换所需的页表根，任务通过 `mm_get()/mm_put()` 持有和释放地址空间引用。
+
+Normal 区的 4 KiB 单页请求先从当前 CPU 的 PCP 空闲页池取页，池空时向 Buddy 批量补页。连续多页由 Buddy 拆分和合并；Normal 区分配失败时先排空各核页池，再按原阶重试。VM 数据页在缺页时取得第一份引用，页表项或后备对象用 `page_get()` 和 `page_put()` 管理共享，最后一份引用释放后页框才能复用。
+
+`kmalloc()` 按大小选择 Slab 缓存。各规格按需取得后备块，1 KiB 及以下的对象用一张 4 KiB 页承载，较大对象的缓存记录首选阶数和能容纳一个对象的最小阶数。Slab 按规格分别加锁；释放对象时由其所在页找到 slab，回收空 slab 时按实际分配阶数归还整块。
+
+一把可睡眠的 VM 锁保护 VMA、用户页表和回收扫描。文件与共享匿名对象按页号在链式哈希表中查找缓存页；驻留的对象页进入同一条 Clock 队列。普通文件 I/O 单独保护文件位置，复制用户缓冲区时先释放页缓存锁，以便缺页处理能再次访问缓存。修改映射权限或解除映射时，内核等待相关 CPU 确认 TLB 失效后才复用物理页。
 
 普通文件的 `read`、`write` 和共享映射使用同一份文件页内容。物理页供应低于水位时，内核按 Clock 的第二次机会规则回收，根据页表的 Accessed 位和普通文件 I/O 记录的访问决定是否跳过候选页。干净文件页可直接丢弃，共享文件脏页撤销各别名的写权限后写回。启用交换区后，私有匿名页、文件映射的私有 COW 副本和共享匿名页也可换出。随后访问会按需从文件或交换区读回。
 
-FAT32 的扇区读写通过 32 个哈希桶，每桶容纳 4 个 512 字节扇区，各桶独立加睡眠锁并按 LRU 淘汰。扇区写采用直写，交换 I/O 按 4 KiB 页直接访问 ATA。要启用匿名页交换，使用下面的命令从现有的整卷 FAT32 镜像生成一份新镜像，再把 Bochs 的 `ata1-master` 指向新文件。内核只使用卷末带 `TALSWAP1` 标记且大小校验通过的区域。
+FAT32 的扇区读写通过 32 个哈希桶，每桶容纳 4 个 512 字节扇区，各桶独立加睡眠锁并按 LRU 淘汰。扇区写采用直写，交换 I/O 按 4 KiB 页直接访问 ATA。默认虚拟机已启用匿名页交换。内核在 FAT32 卷尾读取 `TALSWAP1` 标记并校验交换区大小。为其他整卷 FAT32 镜像添加交换区时，可以生成一份新镜像。
 
 ```sh
 python3 checks/swap_image.py bin/fat32disk.img bin/fat32-with-swap.img --mib 64
@@ -77,19 +83,25 @@ HPET 以 100 Hz 触发 BSP，并通过 IPI 驱动其他 CPU 的时间片。新�
 make all
 ```
 
-在支持 SMP 和 x2APIC 的 Bochs 中启动四个 CPU，省略 `CPUS` 时启动一个。
+使用 clangd 阅读代码时，在项目根目录运行 `make compdb`。它会从 Makefile 的实际编译规则生成 `compile_commands.json`，包含内核、用户程序和测试各自的头文件路径与宏。改动编译参数后重新运行即可；查看实验分支可用 `make compdb EXTRA_CFLAGS=-DTALIOS_EXPERIMENT`。
+
+在项目根目录启动日常开发用的虚拟机。
 
 ```sh
-make run CPUS=4
+make run
 ```
 
-启用 Bochs GDB stub 进行调试：
+默认拓扑为 1 个插槽、8 核、每核 1 个硬件线程，内存为 2 GiB。`bin/talios-boot.img` 提供启动代码和内核，`bin/talios-4g.img` 是 4 GiB 稀疏硬盘，其中约 3.5 GiB 是 FAT32，卷后留有 4 KiB 交换区头和 512 MiB 交换页。首次运行会创建镜像，后续启动复用硬盘并按需更新程序。`make clean` 会保留镜像。
+
+镜像工具使用 Python 3、`mkfs.fat`（dosfstools）、`mcopy`（mtools）和 `flock`。默认使用项目的 `bin/tools/bochs-smp`。缺少该程序时，构建规则从 `BOCHS_SRC`（默认 `~/bochs`）所指的 Bochs 3.0 源码编译 X11 和无界面后端。也可以用 `BOCHS=/path/to/bochs` 指定已支持 SMP 和 x2APIC 的 Bochs。
+
+有 X11 显示时默认打开图形窗口。使用 `make run VM_DISPLAY=nogui` 可在终端查看启动输出。运行用的内核编译到 `build/vm/bin/`，通过 Bochs 的 E9 端口同步输出内核消息。看到 `SMP online 8/8 CPUs` 和 `VM swap 131072 pages` 表示全部核心已上线，内核已注册交换区。用 `make run CPUS=4` 可临时改为四核。
+
+使用单核 Bochs GDB stub 调试时，先关闭使用同一硬盘的虚拟机，再运行：
 
 ```sh
 make debug
 ```
-
-`assmble.sh` 会通过 `sudo mount` 挂载镜像，把 `loader.bin`、`kernel.bin` 和 `init.bin` 拷贝进 FAT 镜像，并用 `fsck.vfat` 检查 boot 镜像。
 
 `make check-heap` 用宿主 C 编译器验证最小堆的插入、任意节点删除和弹出堆顶，每一步都检查堆序及节点归属。
 
@@ -122,11 +134,13 @@ make check-pager BOCHS=/path/to/bochs CHECK_CPUS="1 2 4 8"
 
 - `bootloader/`：BIOS 启动扇区、FAT12 辅助代码和二级加载器。
 - `kernel/`：内核主体、架构相关代码、驱动、VFS、FAT32、调度器、内存管理、异常、中断和系统调用。
+- `kernel/memory/` 包含 Buddy、PCP、Slab、虚拟内存、VMA、文件映射和交换区实现。
+  `mmap.c` 处理映射区间的建立、拆分和解除。`vm_object.c` 管理后备对象的页缓存、写回和 Clock 回收。`vm.c` 负责缺页解析、回收水位和私有页扫描。
 - `kernel/utils/` 提供侵入式链表、最小堆和位图操作。使用者负责节点生命周期和并发访问。
 - `user/`：用户态运行库、系统调用 ABI 包装、malloc、头文件和 demo init 进程。
 - `makefile`：内核、bootloader 和用户态镜像的构建规则。
 - `bochsrc.floppy`：Bochs 配置，使用软盘启动镜像和 FAT32 ATA 磁盘镜像。
-- `assmble.sh`：镜像组装脚本。
+- `tools/vm_images.py` 制作和更新启动软盘与持久化硬盘。
 - `init.py`：Bochs 远程 GDB 调试辅助脚本。
 
 ## 尚未实现完毕的地方
@@ -178,7 +192,7 @@ make check-pager BOCHS=/path/to/bochs CHECK_CPUS="1 2 4 8"
 0xffff_8000_0010_0000  +---------------------------------------+
                        | kernel 映像起始地址                     |
                        | .text / .rodata / .data / init_task / .bss |
-                       | _end 之后放置内存管理结构、slab、kmalloc |
+                       | _end 之后放置物理页和内存区描述符        |
 0xffff_8000_0000_0000  +---------------------------------------+
                        | PAGE_OFFSET，物理地址直接映射窗口起点   |
                        +---------------------------------------+

@@ -9,7 +9,9 @@
 #define PAGER_OBSERVED(event) ((void)0)
 #endif
 struct Page;
-void swap_probe(unsigned long volume_sectors);
+/* Slot zero is the empty sentinel. reserve returns one owned reference;
+ * fork may share the disk copy with get, and the last put recycles the slot.
+ * A live caller reference is required throughout swap_io. */
 int swap_available(void);
 unsigned long swap_reserve(void);
 void swap_get(unsigned long slot);

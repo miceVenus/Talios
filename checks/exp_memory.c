@@ -1,7 +1,7 @@
 #include "exp_memory.h"
-#include "../user/mman.h"
-#include "../user/stdio.h"
-#include "../user/unistd.h"
+#include "mman.h"
+#include "stdio.h"
+#include "unistd.h"
 
 __asm__(".pushsection .text.entry,\"ax\"\n jmp main\n .popsection");
 

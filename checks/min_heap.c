@@ -2,8 +2,8 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "../kernel/utils/container.h"
-#include "../kernel/utils/min_heap.h"
+#include "utils/container.h"
+#include "utils/min_heap.h"
 
 enum { entries_count = 129 };
 struct Entry {

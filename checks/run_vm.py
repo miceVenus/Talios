@@ -100,10 +100,8 @@ def boot(work, binaries, init, marker, cpus, bochs, *, ram_mib=128, cpu_fixture=
     config = (ROOT / "bochsrc.floppy").read_text()
     for old, new in [
         ("display_library: x", "display_library: nogui"),
-        ("bin/boot.img", "boot.img"), ("bin/fat32disk.img", "disk.img"),
+        ("bin/talios-boot.img", "boot.img"), ("bin/talios-4g.img", "disk.img"),
         ("host=2048, guest=2048", f"host={ram_mib}, guest={ram_mib}"),
-        ("megs: 2048", f"megs: {ram_mib}"),
-        ("port_e9_hack: enabled=0", "port_e9_hack: enabled=1"),
         ("speaker: enabled=1", "speaker: enabled=0"), ("\nlog: -\n", "\nlog: bochs.log\n"),
         ("panic: action=ask", "panic: action=fatal")]:
         config = config.replace(old, new)
@@ -199,6 +197,8 @@ if __name__ == "__main__":
         targets = ["all", "pagercheck" if args.pager else "vmcheck"]
         if args.pager:
             flags += " -DTALIOS_PAGER_CHECK"
+        else:
+            flags += " -DTALIOS_ALLOCATOR_CHECK"
         if args.sched:
             flags += " -DTALIOS_SCHED_CHECK"
             targets.append("schedcheck")
@@ -214,7 +214,10 @@ if __name__ == "__main__":
                 boot(work / f"limit-{n}", binaries, "pagercheck.bin", b"PAGER LIMIT PASS\n",
                      n, bochs, ram_mib=64, swap_mib=1, timeout=120)
                 continue
-            boot(work / f"shell-{n}", binaries, "init.bin", b"[SHELL]#:", n, bochs)
+            startup = boot(work / f"shell-{n}", binaries, "init.bin", b"[SHELL]#:", n, bochs)
+            if "ALLOCATOR PASS\n" not in startup:
+                raise RuntimeError(f"missing allocator check on {n} CPUs")
+            print(f"[{n} CPUs] ALLOCATOR PASS", flush=True)
             boot(work / f"vm-{n}", binaries, "vmcheck.bin", b"VM PASS\n", n, bochs)
             if args.sched:
                 boot(work / f"sched-{n}", binaries, "schedcheck.bin", b"SCHED PASS\n", n, bochs)

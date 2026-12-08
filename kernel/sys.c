@@ -11,7 +11,6 @@
 #include "fat32.h"
 #include "dirent.h"
 #include "sys.h"
-#include "mmap.h"
 
 
 extern file_operations keyboard_operation;

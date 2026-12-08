@@ -21,9 +21,13 @@ static inline void bitmap_clear(unsigned long *map, unsigned long bit){
     map[bit / BITMAP_WORD_BITS] &= ~(1UL << (bit % BITMAP_WORD_BITS));
 }
 
-/* Return bits when the bitmap is full. Padding in its last word is ignored. */
-static inline unsigned long bitmap_first_clear(const unsigned long *map, unsigned long bits){
+/* 
+Return bits when the bitmap is full. Padding in its last word is ignored. 
+find first free slot in range (0, bits) on given map
+*/
+static inline unsigned long bitmap_find_first_free(const unsigned long *map, unsigned long bits){
     unsigned long words = bitmap_word_count(bits);
+    
     for(unsigned long word = 0; word < words; word++){
         unsigned long available = ~map[word];
         if(available){
@@ -31,6 +35,7 @@ static inline unsigned long bitmap_first_clear(const unsigned long *map, unsigne
             return bit < bits ? bit : bits;
         }
     }
+
     return bits;
 }
 

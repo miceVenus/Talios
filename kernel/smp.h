@@ -9,6 +9,6 @@ void smp_init(void);
 void start_smp(unsigned int cpu);
 void smp_kick(unsigned long mask);
 void smp_timer_tick(void);
-void vm_switch_root(int cpu, unsigned long pgd);
+void switch_root(int cpu, unsigned long pgd);
 void smp_invalidate(unsigned long pgd, unsigned long address);
 #endif

@@ -1,9 +1,9 @@
 #ifdef TALIOS_EXPERIMENT
 #include "exp_tlb.h"
-#include "../checks/exp_tlb.h"
+#include "checks/exp_tlb.h"
 #include "errno.h"
 #include "hpet.h"
-#include "mmap.h"
+#include "memory.h"
 #include "sched.h"
 #include "smp.h"
 
@@ -58,24 +58,6 @@ static long spawn_worker(unsigned long entry, unsigned long stack, unsigned long
     return do_fork(&regs, CLONE_VM, stack - 8, 0);
 }
 
-static long revoke_write(unsigned long addr){
-    struct LocalMemManager *mm = CURRENT->lmm;
-    vm_lock(mm);
-    vm_area_struct *vma = find_vma(mm, addr);
-    int rc = -EINVAL;
-    if(vma && addr >= vma->start && (vma->mmap_flags & MAP_SHARED) &&
-       (vma->mmap_flags & MAP_ANONYMOUS) && (vma->prot & PROT_WRITE)){
-        struct Page *page;
-        rc = vm_backing_page(vma, addr, 0, 0, &page);
-        if(!rc){
-            vm_writeprotect(mm, addr, page);
-            page_put(page);
-        }
-    }
-    vm_unlock(mm);
-    return rc;
-}
-
 long sys_exp_tlb(unsigned long op, unsigned long a, unsigned long b, unsigned long c){
     if(op == TLB_WORKER) return spawn_worker(a, b, c);
     if(op == TLB_RESULT){
@@ -87,13 +69,13 @@ long sys_exp_tlb(unsigned long op, unsigned long a, unsigned long b, unsigned lo
 
     memset(&sample, 0, sizeof(sample));
     sample.period_fs = exp_hpet_period_fs();
-    watched_root = (unsigned long)CURRENT->lmm->pgd;
+    watched_root = mm_root(CURRENT->lmm);
     watched_va = a;
     __atomic_store_n(&collecting, 1, __ATOMIC_RELEASE);
     /* User protection-write #PF (7), or missing-page user read #PF (4). */
     __atomic_store_n(&watch_fault, op == TLB_REVOKE_WRITE ? 7 : 4, __ATOMIC_RELEASE);
     unsigned long begin = exp_hpet_now();
-    long rc = op == TLB_UNMAP ? vm_unmap(CURRENT->lmm, a, PAGE_4K_SIZE) : revoke_write(a);
+    long rc = op == TLB_UNMAP ? vm_unmap(CURRENT->lmm, a, PAGE_4K_SIZE) : vm_test_revoke_write(CURRENT->lmm, a);
     sample.op_ticks = exp_hpet_now() - begin;
     __atomic_store_n(&collecting, 0, __ATOMIC_RELEASE);
     return rc;

@@ -1,8 +1,8 @@
 #include "exp_tlb.h"
-#include "../user/fcntl.h"
-#include "../user/mman.h"
-#include "../user/stdio.h"
-#include "../user/unistd.h"
+#include "fcntl.h"
+#include "mman.h"
+#include "stdio.h"
+#include "unistd.h"
 #include <cpuid.h>
 
 __asm__(".pushsection .text.entry,\"ax\"\n jmp main\n .popsection");

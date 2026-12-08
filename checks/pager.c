@@ -1,12 +1,13 @@
-#include "../user/fcntl.h"
-#include "../user/mman.h"
-#include "../user/stdio.h"
-#include "../user/unistd.h"
-#include "../kernel/errno.h"
+#include "fcntl.h"
+#include "mman.h"
+#include "stdio.h"
+#include "unistd.h"
+#include "kernel/errno.h"
 
 __asm__(".pushsection .text.entry,\"ax\"\n jmp main\n .popsection");
 
-enum { page = 4096, pages = 8192 };
+/* Touch the whole 64 MiB guest RAM budget so the kernel must reclaim pages. */
+enum { page = 4096, pages = (64 * 1024 * 1024) / page };
 extern long errno;
 static void check(int ok, const char *why){
     if(!ok){ printf("PAGER FAIL %s\n", why); _exit(1); }

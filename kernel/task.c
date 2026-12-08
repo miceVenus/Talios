@@ -2,7 +2,6 @@
 #include "gate.h"
 #include "printk.h"
 #include "memory.h"
-#include "mmap.h"
 #include "schedule.h"
 #include "smp.h"
 #include "fat32.h"
@@ -20,7 +19,6 @@
 
 struct  TaskStruct * GetCurrent();
 
-struct LocalMemManager InitLmm = {0};
 /* FXSAVE64 layout: default x87 control word, empty tag word, default MXCSR. */
 static const unsigned char initial_fxstate[512] __attribute__((aligned(16))) = {
     [0] = 0x7f, [1] = 0x03, [24] = 0x80, [25] = 0x1f
@@ -42,7 +40,6 @@ struct ThreadStruct InitThread = {
 struct TssStruct InitTss[NR_CPUS] = {[0 ... NR_CPUS - 1] = INIT_TSS};
 union TaskUnion* InitTaskUnions[NR_CPUS] = {&InitTaskUnion, 0};
 
-extern struct GlobalMemManager MMS;
 
 
 __asm__ (   
@@ -181,35 +178,17 @@ unsigned long do_execve(struct PtRegs* regs, char *name){
     const unsigned long base = 0x800000, stack = 0xa00000;
     file *filp = open_exec_file(name);
     if((unsigned long)filp >= (unsigned long)-4095) return (long)filp;
-    unsigned long size = filp->dentry->dir_node->file_size;
-    if(!size || size > stack - base - PAGE_4K_SIZE){
-        file_put(filp);
-        return -ENOEXEC;
-    }
-
-    struct LocalMemManager *mm = mm_create();
-    if(!mm){ file_put(filp); return -ENOMEM; }
-    unsigned long end = base + PAGE_4K_ALIGN_UP(size);
-    /* The flat image combines instructions and initialized data. The rest
-     * of its historical window supplies demand-zero BSS and the user stack. */
-    long rc = vm_map(mm, filp, base, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_FIXED | MAP_PRIVATE, 0);
+    struct LocalMemManager *mm;
+    int rc = mm_create_flat_image(filp, base, stack, 0xc00000, &mm);
     file_put(filp);
-    if(rc >= 0)
-        rc = vm_map(mm, NULL, end, stack - end, PROT_READ | PROT_WRITE,
-                    MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, 0);
-    if(rc < 0){ mm_put(mm); return rc; }
+    if(rc) return rc;
 
-    mm->StartCode = base;
-    mm->EndCode = base + size;
-    mm->StartStack = stack;
-    mm->StartBrk = mm->EndBrk = 0xc00000;
     struct LocalMemManager *old = CURRENT->lmm;
     unsigned long irq = irq_save();
     CURRENT->lmm = mm;
     CURRENT->flags &= ~(PF_VFORK | PF_KTHREAD);
     CURRENT->AddrLimit = TASK_SIZE;
-    vm_switch_root(CURRENT->cpu_id, (unsigned long)mm->pgd);
+    switch_root(CURRENT->cpu_id, mm_root(mm));
     __asm__ volatile("fxrstor64 %0" :: "m"(initial_fxstate));
     complete_vfork(CURRENT);
     irq_restore(irq);
@@ -283,9 +262,7 @@ unsigned long do_fork(struct PtRegs *regs, unsigned long flags, unsigned long st
     memcopy(parent->handle_array, child->handle_array, sizeof(child->handle_array));
     ListInit(&child->list);
     if(flags & CLONE_VM){
-        if(child->lmm != &InitLmm){
-            __atomic_fetch_add(&child->lmm->users, 1, __ATOMIC_RELAXED);
-        }
+        mm_get(child->lmm);
         child->flags |= PF_VFORK;
     }else{
         child->lmm = mm_fork(parent->lmm);
@@ -310,8 +287,8 @@ void DoExit(unsigned long code){
     TaskStruct *task = CURRENT;
     struct LocalMemManager *old = task->lmm;
     unsigned long irq = irq_save();
-    task->lmm = &InitLmm;
-    vm_switch_root(CURRENT->cpu_id, (unsigned long)InitLmm.pgd);
+    task->lmm = &kernel_mm;
+    switch_root(CURRENT->cpu_id, mm_root(&kernel_mm));
     complete_vfork(task);
     irq_restore(irq);
     mm_put(old);
@@ -325,44 +302,12 @@ Init After Memory
 */
 void TaskInit(){
 
-    extern char _data;
-    extern char _rodata;
-    extern char _bss;
-    extern char _ebss;
-    extern unsigned long _stack_start;
-
-    long cpu_id         = smp_cpu_id();
-
-    unsigned long * vaddr   = NULL;
-    unsigned long * tmp     = NULL;
-
-    vaddr = (unsigned long *)PHY_TO_VIRT(((unsigned long)GetCr3()) & (~0xfffUL));
-    *vaddr = 0UL;
-
-    for(int i = 256; i < 512; i++){
-        tmp = vaddr + i;
-        if(*tmp == 0){
-            unsigned long *virtual = kmalloc(PAGE_4K_SIZE, 0);
-            memset(virtual, 0, PAGE_4K_SIZE);
-            SetPML4E(tmp, VIRT_TO_PHY(virtual), PEA_SUPERVISOR_TABLE);
-        }
+    long cpu_id = smp_cpu_id();
+    if(mm_init_kernel(CURRENT->AddrLimit)){
+        ColorPrintfk(RED, BLACK, "Cannot initialize the kernel page tables\n");
+        cli();
+        for(;;) hlt();
     }
-
-
-    InitLmm.pgd         =   (pml4t_t *)GetCr3();
-    InitLmm.StartCode   =   MMS.StartCode;
-    InitLmm.EndCode     =   MMS.EndCode;
-    InitLmm.StartData   =   (unsigned long)(&_data);
-    InitLmm.EndData     =   MMS.EndData;
-    InitLmm.StartRoData =   (unsigned long)(&_rodata);
-    InitLmm.EndRoData   =   MMS.EndRoData;
-    InitLmm.StartBrk    =   MMS.StartBrk;
-    InitLmm.EndBrk      =   CURRENT->AddrLimit;
-    InitLmm.start_bss   =   (unsigned long)(&_bss);
-    InitLmm.end_bss     =   (unsigned long)(&_ebss);
-    InitLmm.StartStack  =   _stack_start;
-    if(InitLmm.vma_list.next == NULL)
-        lmm_init(&InitLmm);
 
     InitTss[cpu_id].rsp0 = InitThread.rsp0;
 

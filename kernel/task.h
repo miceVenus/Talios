@@ -30,7 +30,7 @@
 #define INIT_TASK(tsk) {    \
     .state  =   TASK_UNINTERRUPTABLE,    \
     .flags  =   PF_KTHREAD,             \
-    .lmm    =   &InitLmm,               \
+    .lmm    =   &kernel_mm,               \
     .thread =   &InitThread,            \
     .AddrLimit  = TASK_SIZE,            \
     .pid        = 0,                    \

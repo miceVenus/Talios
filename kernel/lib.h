@@ -162,6 +162,5 @@ long    copy_from_user(const void *from, void *to, unsigned long size);
 long    copy_to_user(void * from, void * to, unsigned long size);
 
 long    strncpy_from_user(const char *src, char *dst, unsigned long size);
-long    strnlen_user(const char *src, unsigned long size);
 
 #endif

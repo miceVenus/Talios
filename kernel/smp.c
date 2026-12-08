@@ -4,7 +4,7 @@
 #include "interrupt.h"
 #include "schedule.h"
 #include "hpet.h"
-#include "mmap.h"
+#include "memory.h"
 #include "printk.h"
 #ifdef TALIOS_EXPERIMENT
 #include "exp_tlb.h"
@@ -16,7 +16,6 @@
 #define AP_BOOT_PHYS 0x20000UL
 
 extern unsigned char _APU_boot_start[], _APU_boot_end[];
-extern struct LocalMemManager InitLmm;
 extern struct TssStruct InitTss[NR_CPUS];
 extern union TaskUnion *InitTaskUnions[NR_CPUS];
 
@@ -83,7 +82,7 @@ static void tlb_ipi(struct PtRegs *regs, unsigned long nr, unsigned long arg){
     drain_tlb();
 }
 
-void vm_switch_root(int cpu, unsigned long pgd){
+void switch_root(int cpu, unsigned long pgd){
     /* Interrupts are disabled across publication and the flushing CR3 load. */
     __atomic_store_n(&active_root[cpu], pgd, __ATOMIC_SEQ_CST);
     
@@ -147,7 +146,7 @@ void smp_init(void){
         t->cpu_id = cpu;
         t->state = TASK_RUNNING;
         t->flags = PF_KTHREAD;
-        t->lmm = &InitLmm;
+        t->lmm = &kernel_mm;
         t->parent = &InitTaskUnions[0]->task;
         t->AddrLimit = ~0UL;
         ListInit(&t->list);
@@ -184,7 +183,7 @@ void start_smp(unsigned int cpu){
     set_lapic_tpr(0);
     LTR(10 + 2 * cpu);
     vm_cpu_init();
-    vm_switch_root(cpu, (unsigned long)InitLmm.pgd);
+    switch_root(cpu, mm_root(&kernel_mm));
     task_cpu_init();
     __atomic_fetch_or(&online, 1UL << cpu, __ATOMIC_RELEASE);
     sched_idle();

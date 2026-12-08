@@ -1,7 +1,7 @@
 #include "schedule.h"
 #include "smp.h"
 #ifdef TALIOS_EXPERIMENT
-#include "../checks/exp_sched.h"
+#include "checks/exp_sched.h"
 #include "hpet.h"
 #include "errno.h"
 #endif
@@ -249,7 +249,7 @@ void schedule(void){
     raw_spin_unlock(&table_lock);
 
     // change page table
-    vm_switch_root(cpu, (unsigned long)next->lmm->pgd);
+    switch_root(cpu, mm_root(next->lmm));
     // change context
     switch_context(prev, next, &prev->thread->rsp, &prev->thread->rip,
                    next->thread->rsp, next->thread->rip);

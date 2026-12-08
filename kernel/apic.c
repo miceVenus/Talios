@@ -22,7 +22,6 @@
 
 
 extern interrupt_t interrupt[24];
-extern struct GlobalMemManager MMS;
 
 
 struct IoApicMap IoApicMap;

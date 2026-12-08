@@ -15,7 +15,6 @@
 #include "hpet.h"
 #include "softirq.h"
 #include "schedule.h"
-#include "mmap.h"
 #include "test/memory_test.h"
 #include "disk.h"
 
@@ -27,9 +26,12 @@ void BRK(){
 extern unsigned long _stack_start;
 // extern unsigned int TssTable[];
 
-extern struct GlobalMemManager MMS;
 extern Time global_time;
 extern struct TssStruct InitTss[NR_CPUS];
+
+#ifdef TALIOS_ALLOCATOR_CHECK
+void check_allocator(void);
+#endif
 
 void main(){
 
@@ -49,10 +51,10 @@ void main(){
 
     // memory init start
 
-    InitMemory();
-
-    InitPageTable();
-    vm_init();
+    memory_init();
+#ifdef TALIOS_ALLOCATOR_CHECK
+    check_allocator();
+#endif
 
     // memory init end
 

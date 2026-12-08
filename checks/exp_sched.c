@@ -1,6 +1,6 @@
-#include "../user/mman.h"
-#include "../user/stdio.h"
-#include "../user/unistd.h"
+#include "mman.h"
+#include "stdio.h"
+#include "unistd.h"
 #include "exp_sched.h"
 #include <cpuid.h>
 
